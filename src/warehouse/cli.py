@@ -25,6 +25,7 @@ from warehouse.client import BinanceClient
 from warehouse.config import Settings, get_settings
 from warehouse.errors import WarehouseError
 from warehouse.extract import run_exchange_info, run_extract
+from warehouse.gold import run_build_gold
 from warehouse.load import load_run
 from warehouse.log import new_run_id, setup_logging
 from warehouse.scd2 import run_scd2
@@ -89,6 +90,11 @@ def build_parser() -> argparse.ArgumentParser:
     li.add_argument(
         "--page-id", type=int, default=None, help="one bronze page; default: every pending snapshot"
     )
+    bg = sub.add_parser(
+        "build-gold", help="rebuild one UTC day of gold.fact_trade and gold.fact_market_minute"
+    )
+    bg.add_argument("--day", type=date.fromisoformat, required=True, help="UTC day, YYYY-MM-DD")
+    bg.add_argument("--symbol", default=None, help="default: first symbol in config.yaml")
     return parser
 
 
@@ -200,6 +206,11 @@ def main(argv: list[str] | None = None) -> int:
             )
         elif args.command == "load-instruments":
             run_scd2(settings.dsn.get_secret_value(), args.page_id)
+
+        elif args.command == "build-gold":
+            run_build_gold(
+                settings.dsn.get_secret_value(), args.day, args.symbol or settings.symbols[0], run_id
+            )
 
         elif args.command == "validate":
             used_run, results = validate_run(

@@ -348,6 +348,149 @@ However, the predicted fix was not sufficient.
 Precomputing the timestamp improves the data model and avoids repeated timestamp-cleaning logic, but timestamp conversion was not the main bottleneck. The query still needs to process millions of rows and externally sort them.
 
 
+# Optimisation notes
+
+## 1. Staging day read in `build-gold` (T066)
+
+`build-gold` reads one symbol's trades for one UTC day from `raw.binance_agg_trades`.
+This benchmark isolates the staging range read and measures a row count and quantity total.
+It does not time the full Gold build.
+
+**Environment** — PostgreSQL 16 in local Docker, with approximately 2.17 million Binance
+aggregate trades. The query selects BTCUSDT for the half-open UTC window
+`[2024-12-31 00:00, 2025-01-01 00:00)`.
+
+```sql
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT count(*), sum(qty)
+FROM raw.binance_agg_trades
+WHERE symbol = 'BTCUSDT'
+  AND ts_us >= 1735603200000000
+  AND ts_us <  1735689600000000;
+```
+
+### A. Observed plans
+
+Both runs used the same plan shape.
+
+```text
+Finalize Aggregate
+  -> Gather (2 workers planned and launched)
+       -> Partial Aggregate
+            -> Parallel Seq Scan on binance_agg_trades
+                 actual rows=406123 loops=3
+                 Rows Removed by Filter: 318724
+```
+
+| Metric | Run 1 | Run 2 |
+| --- | ---: | ---: |
+| Planning time | 33.467 ms | 1.171 ms |
+| Execution time | 723.475 ms | 231.278 ms |
+| Shared buffer hits | 381 | 0 |
+| Shared buffer reads | 30,684 | 31,065 |
+| Shared buffer hits + reads | 31,065 | 31,065 |
+| Matching rows per scan loop (approx.) | 406,123 | 406,123 |
+| Filtered rows per scan loop (approx.) | 318,724 | 318,724 |
+
+The scan selected approximately 1.22 million rows across three loops, about 56% of the
+rows examined. Both runs reported the same total buffer activity. Execution time fell
+by about 68% on the repeat run. The same sequential scan completed faster, so the
+timings show run-to-run variation. An operating-system cache hit can satisfy a
+PostgreSQL shared-buffer read, and concurrent workload can also affect timing. These
+plans do not identify the cause of the difference.
+
+### B. Index design
+
+The primary key `(symbol, agg_trade_id)` supports trade-ID lookups within a symbol.
+T066 adds a B-tree index to support time-range lookups within a symbol.
+
+```sql
+CREATE INDEX IF NOT EXISTS binance_agg_trades_symbol_ts_idx
+ON raw.binance_agg_trades (symbol, ts_us);
+```
+
+With `symbol` first and `ts_us` second, the equality condition selects a symbol and the
+range conditions identify a contiguous time slice within it. The index adds storage
+and maintenance work on staging inserts.
+
+At roughly 56% selectivity, PostgreSQL may estimate that scanning the table in
+parallel is cheaper than fetching a large share of its heap rows through the index.
+The index gives the planner an additional option for more selective reads, such as a
+single hour or a day in a larger history.
+
+### C. Keep the time filter indexable
+
+`day_window()` computes the UTC boundaries once in Python and passes them to SQL as
+integer microseconds. The SQL compares them directly with the stored column:
+
+```sql
+WHERE symbol = 'BTCUSDT'
+  AND ts_us >= 1735603200000000
+  AND ts_us <  1735689600000000
+```
+
+A filter such as
+`((timestamptz 'epoch' + ts_us * interval '1 microsecond') AT TIME ZONE 'UTC')::date = DATE '2024-12-31'`
+applies a conversion to the column. The ordinary `(symbol, ts_us)` index can still
+support the symbol condition, but it cannot directly use the converted expression
+as a range on `ts_us`.
+
+### D. Verify the effect locally
+
+The supplied plans show sequential scans. A comparison with index presence confirmed
+and the local storage cost are still pending.
+
+1. Apply the current DDL with `make up` and confirm that the index exists:
+
+   ```sql
+   SELECT indexname, indexdef
+   FROM pg_indexes
+   WHERE schemaname = 'raw'
+     AND tablename = 'binance_agg_trades';
+   ```
+
+2. Rerun the full-day benchmark with the index present. Record the scan type, buffer
+   activity, and median execution time across repeated runs under comparable
+   conditions. A parallel sequential scan is a valid outcome for this window.
+
+3. Compare these two predicates on the same first hour of 31 December UTC. Use the
+   benchmark query above for both runs and substitute only its `WHERE` clause.
+
+   **Direct range**
+
+   ```sql
+   WHERE symbol = 'BTCUSDT'
+     AND ts_us >= 1735603200000000
+     AND ts_us <  1735606800000000
+   ```
+
+   **Timestamp expression**
+
+   ```sql
+   WHERE symbol = 'BTCUSDT'
+     AND (timestamptz 'epoch' + ts_us * interval '1 microsecond')
+         AT TIME ZONE 'UTC' >= TIMESTAMP '2024-12-31 00:00:00'
+     AND (timestamptz 'epoch' + ts_us * interval '1 microsecond')
+         AT TIME ZONE 'UTC' <  TIMESTAMP '2024-12-31 01:00:00'
+   ```
+
+   Compare whether the time predicate appears under `Index Cond` or `Filter` and
+   how many buffers the two plans access.
+
+4. Record the relation and index sizes:
+
+   ```sql
+   SELECT pg_size_pretty(pg_relation_size('raw.binance_agg_trades')) AS table_size,
+          pg_size_pretty(pg_relation_size('raw.binance_agg_trades_symbol_ts_idx')) AS index_size;
+   ```
+
+### E. Alternatives considered
+
+- **BRIN on `ts_us`** uses less storage but depends on physical time correlation for
+  effective pruning. Historical backfills can weaken that correlation.
+- **Physical staging partitions by UTC day** could let PostgreSQL prune unrelated
+  days and simplify historical maintenance at the cost of managing partitions.
+
 
 
 
