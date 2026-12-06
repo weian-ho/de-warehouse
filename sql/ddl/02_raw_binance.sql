@@ -22,3 +22,7 @@ CREATE TABLE IF NOT EXISTS raw.binance_agg_trades (
     -- The natural key: a trade of a symbol exists once. Makes every load idempotent.
     PRIMARY KEY (symbol, agg_trade_id)
 );
+
+
+-- T066: build-gold reads one symbol-day at a time (docs/optimisation.md)
+CREATE INDEX IF NOT EXISTS binance_agg_trades_symbol_ts_idx ON raw.binance_agg_trades (symbol, ts_us);

@@ -60,3 +60,5 @@ CREATE TABLE IF NOT EXISTS gold.fact_market_minute (
     CONSTRAINT fact_market_minute_fills        CHECK (trade_count >= agg_trade_rows),  -- each row bundles >= 1 fill
     CONSTRAINT fact_market_minute_ohlc         CHECK (low <= open AND open <= high AND low <= close AND close <= high)
 );
+-- T066: build-gold deletes and reads one UTC day of one symbol at a time (docs/optimisation.md)
+CREATE INDEX IF NOT EXISTS fact_trade_symbol_time_idx ON gold.fact_trade (venue_key, symbol, trade_time);
