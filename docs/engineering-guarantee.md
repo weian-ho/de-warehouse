@@ -140,7 +140,7 @@ max(agg_trade_id)
 
 
 
-
+Reminder: Gold should reset together with watermark
 
 
 
