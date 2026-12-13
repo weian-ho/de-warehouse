@@ -87,6 +87,9 @@ When a setting appears in more than one place, the order of precedence is: envir
 | Load history | `uv run warehouse backfill --start 2024-12-31 --end 2025-01-01` |
 | Re-load landed pages, no API calls | `uv run warehouse load --run-id <run_id>` |
 | All commands and flags | `uv run warehouse --help`, `uv run warehouse <command> --help` |
+| Load instrument snapshots into `dim_instrument` (SCD2) | `uv run warehouse load-instruments` (all pending snapshots, oldest first) |
+| Build one day of gold facts | `uv run warehouse build-gold --day 2024-12-31` |
+| Build a range of days | `uv run warehouse build-gold --start 2024-12-31 --end 2025-01-01` (one transaction per day; stops at the first failed day; re-running is safe) |
  
 Every log line carries `run=<run_id>`. That same id is stored on the bronze pages, so a run's log lines and its data can be matched to each other.
  

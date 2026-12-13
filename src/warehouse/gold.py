@@ -2,6 +2,7 @@
 a full recomputation within the day.
 
     uv run warehouse build-gold --day 2024-12-31 [--symbol BTCUSDT]
+    uv run warehouse build-gold --start 2024-12-01 --end 2024-12-31 [--symbol BTCUSDT]   (T068)
 
 One transaction:
   0. lock         one build per (symbol, day) at a time
@@ -24,6 +25,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from pathlib import Path
+from time import monotonic
 
 import psycopg
 
@@ -183,11 +185,60 @@ def build_day(conn: psycopg.Connection, day: date, symbol: str, run_id: str) -> 
     return BuildResult(day, symbol, t_rows, m_count, t_qty, t_unknown)
 
 
-def run_build_gold(dsn: str, day: date, symbol: str, run_id: str) -> BuildResult:
+# Pre-flight for a range: which days have NO staging trades at all? Each day's test is a ts_us
+# range on constants, so it uses the (symbol, ts_us) index (docs/optimisation.md).
+MISSING_DAYS_SQL = """
+SELECT d::date
+FROM generate_series(%(start)s::date, %(end)s::date, interval '1 day') AS d
+WHERE NOT EXISTS (
+    SELECT 1 FROM raw.binance_agg_trades r
+    WHERE r.symbol = %(symbol)s
+      AND r.ts_us >= (extract(epoch FROM d::timestamp) * 1000000)::bigint
+      AND r.ts_us <  (extract(epoch FROM d::timestamp + interval '1 day') * 1000000)::bigint
+)
+ORDER BY 1
+"""
+
+
+def run_build_gold(dsn: str, start: date, end: date, symbol: str, run_id: str) -> list[BuildResult]:
+    """Build every UTC day in [start, end] (inclusive), oldest first, ONE TRANSACTION PER DAY.
+
+    A failure on day N stops the run: days before N stay published, day N rolls back, later days
+    are not attempted. Re-running the same range is safe - each day is replaced, never appended.
+    `--day D` is the range [D, D].
+    """
+    if end < start:
+        raise PermanentError(f"--end {end} is before --start {start}")
+    days = [start + timedelta(days=i) for i in range((end - start).days + 1)]
+    results: list[BuildResult] = []
     try:
-        # autocommit: build_day's conn.transaction() is then a real BEGIN/COMMIT, not a savepoint
+        # autocommit: each build_day's conn.transaction() is a real BEGIN/COMMIT, not a savepoint
         with psycopg.connect(dsn, autocommit=True) as conn:
-            r = build_day(conn, day, symbol, run_id)
+            # refuse to START if any day has no staging trades: a skipped day would be a silent hole
+            # in gold (the same rule as `backfill`, T039)
+            missing = [
+                r[0] for r in conn.execute(MISSING_DAYS_SQL, {"start": start, "end": end, "symbol": symbol})
+            ]
+            if missing:
+                shown = ", ".join(str(d) for d in missing[:10]) + (" ..." if len(missing) > 10 else "")
+                raise PermanentError(
+                    f"{symbol}: {len(missing)} of {len(days)} day(s) have no trades in staging: {shown} - "
+                    "refusing to start; load or backfill them first, or narrow the range"
+                )
+            for day in days:
+                t0 = monotonic()
+                r = build_day(conn, day, symbol, run_id)
+                results.append(r)
+                logger.info(
+                    "%s %s: %s trades in -> %s trades + %s minutes out, %s on unknown instrument (%.1fs)",
+                    symbol,
+                    day,
+                    r.trades,  # = staging rows read: the audit guarantees they are equal
+                    r.trades,
+                    r.minutes,
+                    r.unknown_instrument_trades,
+                    monotonic() - t0,
+                )
     except psycopg.Error as exc:
         first = str(exc).splitlines()[0]
         if isinstance(exc, psycopg.errors.UndefinedTable):
@@ -195,13 +246,16 @@ def run_build_gold(dsn: str, day: date, symbol: str, run_id: str) -> BuildResult
         if isinstance(exc, psycopg.OperationalError):
             raise TransientError(f"database unavailable: {first}") from exc
         raise PermanentError(f"database error: {first}") from exc  # e.g. a named CHECK on a gold table
-    logger.info(
-        "%s %s: published %s trades, %s minutes, qty %s (%s on unknown instrument)",
-        r.symbol,
-        r.day,
-        r.trades,
-        r.minutes,
-        r.qty,
-        r.unknown_instrument_trades,
-    )
-    return r
+    finally:
+        if len(days) > 1 or not results:
+            logger.info(
+                "%s build-gold %s..%s: %s of %s day(s) published, %s trades, %s minutes",
+                symbol,
+                start,
+                end,
+                len(results),
+                len(days),
+                sum(r.trades for r in results),
+                sum(r.minutes for r in results),
+            )
+    return results
