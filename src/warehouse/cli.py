@@ -23,7 +23,7 @@ from pydantic import ValidationError
 from warehouse.bulk import load_zip, run_backfill
 from warehouse.client import BinanceClient
 from warehouse.config import Settings, get_settings
-from warehouse.errors import WarehouseError
+from warehouse.errors import PermanentError, WarehouseError
 from warehouse.extract import run_exchange_info, run_extract
 from warehouse.gold import run_build_gold
 from warehouse.load import load_run
@@ -90,10 +90,11 @@ def build_parser() -> argparse.ArgumentParser:
     li.add_argument(
         "--page-id", type=int, default=None, help="one bronze page; default: every pending snapshot"
     )
-    bg = sub.add_parser(
-        "build-gold", help="rebuild one UTC day of gold.fact_trade and gold.fact_market_minute"
-    )
-    bg.add_argument("--day", type=date.fromisoformat, required=True, help="UTC day, YYYY-MM-DD")
+    bg = sub.add_parser("build-gold", help="rebuild UTC days of gold.fact_trade and gold.fact_market_minute")
+    when = bg.add_mutually_exclusive_group(required=True)
+    when.add_argument("--day", type=date.fromisoformat, help="one UTC day, YYYY-MM-DD")
+    when.add_argument("--start", type=date.fromisoformat, help="first UTC day of a range (with --end)")
+    bg.add_argument("--end", type=date.fromisoformat, help="last UTC day of the range, inclusive")
     bg.add_argument("--symbol", default=None, help="default: first symbol in config.yaml")
     return parser
 
@@ -208,8 +209,16 @@ def main(argv: list[str] | None = None) -> int:
             run_scd2(settings.dsn.get_secret_value(), args.page_id)
 
         elif args.command == "build-gold":
+            if args.day is not None:
+                if args.end is not None:
+                    raise PermanentError("--end goes with --start, not with --day")
+                start = end = args.day
+            elif args.end is None:
+                raise PermanentError("--start needs --end")
+            else:
+                start, end = args.start, args.end
             run_build_gold(
-                settings.dsn.get_secret_value(), args.day, args.symbol or settings.symbols[0], run_id
+                settings.dsn.get_secret_value(), start, end, args.symbol or settings.symbols[0], run_id
             )
 
         elif args.command == "validate":

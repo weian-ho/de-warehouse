@@ -4,3 +4,10 @@ __pycache__/
 *.pyc
 
 
+# Downloaded Binance historical data
+data/binance/*.zip
+data/binance/*.CHECKSUM
+
+# Temporary reconciliation outputs
+/run1.txt
+/run2.txt

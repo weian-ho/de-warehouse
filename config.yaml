@@ -1,5 +1,6 @@
 symbols:
   - BTCUSDT
+  - ETHBTC
 base-url: https://data-api.binance.https://data-api.binance.vision
 page_limit: 1000
 log_level: INFO
