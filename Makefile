@@ -11,7 +11,7 @@ PSQL         := docker exec -i -e PGOPTIONS="-c client_min_messages=warning" $(P
                 sh -c 'psql -q -X -v ON_ERROR_STOP=1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" "$$@"' --
  
 .DEFAULT_GOAL := help
-.PHONY: help up stop test lint ingest goal gold-reset
+.PHONY: help up stop test lint ingest goal gold-reset airflow-up airflow-down airflow-ps airflow-logs airflow-cli airflow-check airflow-reset
  
 help:
 	@echo "make up      start Postgres, wait until it accepts connections, apply the DDL (safe to repeat)"
@@ -64,3 +64,36 @@ gold-reset: up
 	@if [ "$(CONFIRM)" != "yes" ]; then echo "refusing: this drops schema gold and all its data. Run: make gold-reset CONFIRM=yes"; exit 1; fi
 	$(PSQL) -c "DROP SCHEMA IF EXISTS gold CASCADE; DELETE FROM meta.snapshot_state WHERE source = 'binance_exchangeinfo'"
 	@"$(MAKE)" --no-print-directory gold
+
+# --- Airflow (T072) ------------------------------------------------------------
+# Run from the repo root. --env-file: compose reads the same .env as the warehouse.
+AIRFLOW = docker compose --env-file .env -f orchestration/docker-compose.airflow.yml
+
+airflow-up: up  ## build the Airflow image and start Airflow (starts the warehouse first)
+	$(AIRFLOW) up -d --build
+
+airflow-down:  ## stop Airflow; its metadata volume is kept
+	$(AIRFLOW) down
+
+airflow-ps:  ## Airflow containers and their health
+	$(AIRFLOW) ps
+
+airflow-logs:  ## follow the scheduler log
+	$(AIRFLOW) logs -f --tail=100 airflow-scheduler
+
+airflow-cli:  ## one-off Airflow command, e.g. make airflow-cli CMD="airflow dags list"
+	$(AIRFLOW) run --rm airflow-cli $(CMD)
+
+# MSYS_NO_PATHCONV=1: stops Git Bash rewriting /opt/... into C:/Program Files/Git/opt/...
+airflow-check:  ## prove the T072 wiring
+	MSYS_NO_PATHCONV=1 $(AIRFLOW) exec airflow-scheduler airflow config get-value core executor
+	MSYS_NO_PATHCONV=1 $(AIRFLOW) exec -w /opt/warehouse airflow-scheduler python -c "import psycopg; from warehouse.config import get_settings; from warehouse.gold import BUILD_DIR; c = psycopg.connect(get_settings().dsn.get_secret_value()); print('warehouse:', c.execute('select current_user, current_database(), inet_server_addr()').fetchone()); print('airflow tables in warehouse:', c.execute(\"select count(*) from information_schema.tables where table_name in ('dag', 'dag_run', 'task_instance')\").fetchone()[0]); print('sql dir:', BUILD_DIR, BUILD_DIR.is_dir())"
+	$(AIRFLOW) exec airflow-db psql -U airflow -d airflow -tAc "select 'airflow tables in airflow-db: ' || count(*) from information_schema.tables where table_name in ('dag', 'dag_run', 'task_instance')"
+	@if $(AIRFLOW) exec airflow-apiserver python -c "import socket; socket.gethostbyname('dw_postgres')" 2>/dev/null; \
+	then echo "FAIL: airflow-apiserver can resolve dw_postgres"; exit 1; \
+	else echo "ok: airflow-apiserver cannot resolve dw_postgres"; fi
+
+airflow-reset:  ## destroy Airflow's metadata DB and logs (not the warehouse): make airflow-reset CONFIRM=yes
+	@test "$(CONFIRM)" = "yes" || (echo "refusing: add CONFIRM=yes"; exit 1)
+	$(AIRFLOW) down -v
+	rm -rf orchestration/logs

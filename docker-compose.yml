@@ -36,3 +36,8 @@ services:
 volumes:
  pgdata:
 
+# T072: give the network a fixed name so the Airflow project can join it
+networks:
+  default:
+    name: dw_net
+
