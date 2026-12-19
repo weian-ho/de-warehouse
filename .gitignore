@@ -11,3 +11,13 @@ data/binance/*.CHECKSUM
 # Temporary reconciliation outputs
 /run1.txt
 /run2.txt
+
+# Airflow (T072): every value is required; compose refuses to start without them
+AIRFLOW_UID=50000
+AIRFLOW_ADMIN_PASSWORD=
+AIRFLOW_FERNET_KEY=
+AIRFLOW_JWT_SECRET=
+
+# Airflow generated configuration and runtime files
+orchestration/config/airflow.cfg
+orchestration/logs/
