@@ -11,7 +11,7 @@ is safely in raw.
 
 import logging
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 
 import psycopg
@@ -130,6 +130,24 @@ def run_extract(
             logger.info("%s: landed %s pages / %s rows in bronze (run %s)", symbol, pages, rows, run_id)
 
     return ExtractResult(run_id, symbol, start, pages, rows, last_id)
+
+
+def symbols_without_snapshot(dsn: str, symbols: list[str], day: date) -> list[str]:
+    """T073: the symbols that have NO exchangeInfo snapshot fetched during UTC `day` yet."""
+    start = datetime.combine(day, time(0), tzinfo=UTC)
+    try:
+        with psycopg.connect(dsn) as conn:
+            have = {
+                r[0]
+                for r in conn.execute(
+                    """SELECT DISTINCT params->>'symbol' FROM bronze.api_pages
+                       WHERE endpoint = %s AND fetched_at >= %s AND fetched_at < %s""",
+                    (EXCHANGE_INFO_PATH, start, start + timedelta(days=1)),
+                )
+            }
+    except psycopg.Error as exc:
+        raise _classify_db_error(exc) from exc
+    return [s for s in symbols if s not in have]
 
 
 def run_exchange_info(client: BinanceClient, dsn: str, symbols: list[str], run_id: str) -> int:

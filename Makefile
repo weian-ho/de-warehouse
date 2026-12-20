@@ -11,7 +11,7 @@ PSQL         := docker exec -i -e PGOPTIONS="-c client_min_messages=warning" $(P
                 sh -c 'psql -q -X -v ON_ERROR_STOP=1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" "$$@"' --
  
 .DEFAULT_GOAL := help
-.PHONY: help up stop test lint ingest goal gold-reset airflow-up airflow-down airflow-ps airflow-logs airflow-cli airflow-check airflow-reset
+.PHONY: help up stop test lint ingest gold gold-reset airflow-up airflow-down airflow-ps airflow-logs airflow-cli airflow-check airflow-reset
  
 help:
 	@echo "make up      start Postgres, wait until it accepts connections, apply the DDL (safe to repeat)"

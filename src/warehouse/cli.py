@@ -20,13 +20,13 @@ from pathlib import Path
 
 from pydantic import ValidationError
 
-from warehouse.bulk import load_zip, run_backfill
+from warehouse.bulk import DEFAULT_DATA_DIR, load_zip, run_backfill
 from warehouse.client import BinanceClient
 from warehouse.config import Settings, get_settings
 from warehouse.errors import PermanentError, WarehouseError
 from warehouse.extract import run_exchange_info, run_extract
 from warehouse.gold import run_build_gold
-from warehouse.load import load_run
+from warehouse.load import LoadResult, load_run
 from warehouse.log import new_run_id, setup_logging
 from warehouse.scd2 import run_scd2
 from warehouse.validate import FAIL, format_summary, validate_run
@@ -83,7 +83,9 @@ def build_parser() -> argparse.ArgumentParser:
     bf.add_argument("--symbol", default=None, help="default: first symbol in config.yaml")
     bf.add_argument("--start", type=date.fromisoformat, required=True, help="first day, YYYY-MM-DD")
     bf.add_argument("--end", type=date.fromisoformat, required=True, help="last day (inclusive), YYYY-MM-DD")
-    bf.add_argument("--data-dir", type=Path, default=Path("data/binance"), help="where the zips are")
+    bf.add_argument(
+        "--data-dir", type=Path, default=DEFAULT_DATA_DIR, help="where the zips are (default: data/binance)"
+    )
     li = sub.add_parser(
         "load-instruments", help="apply exchangeInfo snapshots in bronze to gold.dim_instrument (SCD2)"
     )
@@ -99,14 +101,20 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def ingest(settings: Settings, args: argparse.Namespace, run_id: str) -> None:
-    """extract (T029) then load (T030) under one run_id.
+def run_ingest(
+    settings: Settings,
+    symbol: str,
+    run_id: str,
+    from_id: int | None = None,
+    max_pages: int = 100,
+    stop_at_id: int | None = None,
+) -> LoadResult:
+    """extract (T029) then load (T030) under one run_id. Shared by the CLI and the Airflow DAG (T073).
 
     If extract fails part-way (429s exhausted, 418, outage), the pages it already
     landed are still loaded before the error is reported, so the watermark keeps
     the progress and the next run continues from there.
     """
-    symbol = args.symbol or settings.symbols[0]
     dsn = settings.dsn.get_secret_value()
     extract_error: WarehouseError | None = None
     with BinanceClient(settings.base_url, settings.http, settings.page_limit) as client:
@@ -116,16 +124,17 @@ def ingest(settings: Settings, args: argparse.Namespace, run_id: str) -> None:
                 dsn,
                 symbol,
                 run_id,
-                from_id=args.from_id,
-                max_pages=args.max_pages,
-                stop_at_id=args.stop_at_id,
+                from_id=from_id,
+                max_pages=max_pages,
+                stop_at_id=stop_at_id,
             )
         except WarehouseError as exc:
             extract_error = exc
             logger.warning("extract stopped early (%s); loading the pages that did land", exc)
-    load_run(dsn, run_id, symbol)
+    result = load_run(dsn, run_id, symbol)
     if extract_error is not None:
         raise extract_error
+    return result
 
 
 def show_agg_trades(settings: Settings, symbol: str, from_id: int | None, max_pages: int) -> None:
@@ -188,7 +197,14 @@ def main(argv: list[str] | None = None) -> int:
             with BinanceClient(settings.base_url, settings.http, settings.page_limit) as client:
                 run_exchange_info(client, settings.dsn.get_secret_value(), settings.symbols, run_id)
         elif args.command == "ingest":
-            ingest(settings, args, run_id)
+            run_ingest(
+                settings,
+                args.symbol or settings.symbols[0],
+                run_id,
+                from_id=args.from_id,
+                max_pages=args.max_pages,
+                stop_at_id=args.stop_at_id,
+            )
         elif args.command == "load":
             load_run(
                 settings.dsn.get_secret_value(),

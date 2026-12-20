@@ -5,7 +5,12 @@ Precedence, highest first:
     2. .env file                    (your local secrets, never committed)
     3. config.yaml                  (non-secret defaults, committed)
     4. defaults written below
+
+Both files are found from the repo root, not the current directory (T073): Airflow
+runs tasks in temporary directories, and `uv run warehouse` from a subfolder works too.
 """
+
+from pathlib import Path
 
 from pydantic import BaseModel, SecretStr
 from pydantic_settings import (
@@ -14,6 +19,9 @@ from pydantic_settings import (
     SettingsConfigDict,
     YamlConfigSettingsSource,
 )
+
+# repo root = two levels above src/warehouse/config.py (same rule as gold.BUILD_DIR)
+REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
 ##we got the http settings in the config.yaml
@@ -27,9 +35,9 @@ class HttpSettings(BaseModel):
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
-        env_file=".env",
+        env_file=REPO_ROOT / ".env",
         env_file_encoding="utf-8",
-        yaml_file="config.yaml",
+        yaml_file=REPO_ROOT / "config.yaml",
         extra="ignore",  # .env also holds PGADMIN_* for docker-compose; ignore them(email,password)
     )
 
@@ -43,6 +51,7 @@ class Settings(BaseSettings):
     # --- from config.yaml ---
     symbols: list[str] = ["BTCUSDT"]
     base_url: str = "https://data-api.binance.vision"
+    bulk_base_url: str = "https://data.binance.vision"  # daily zips (T073 ensure_staging)
     page_limit: int = 1000
     log_level: str = "INFO"
     http: HttpSettings = HttpSettings()
