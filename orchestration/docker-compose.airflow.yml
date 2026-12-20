@@ -41,6 +41,10 @@ x-airflow-common:
     - ./logs:/opt/airflow/logs
     - ./config:/opt/airflow/config
     - ./plugins:/opt/airflow/plugins
+    # T073: bronze zips persist on your disk (not inside the container), and config.yaml is
+    # read live, so editing it needs a restart, not a rebuild
+    - ../data/binance:/opt/warehouse/data/binance
+    - ../config.yaml:/opt/warehouse/config.yaml:ro
   user: "${AIRFLOW_UID:-50000}:0"
   depends_on:
     &airflow-common-depends-on

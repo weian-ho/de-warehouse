@@ -21,3 +21,5 @@ AIRFLOW_JWT_SECRET=
 # Airflow generated configuration and runtime files
 orchestration/config/airflow.cfg
 orchestration/logs/
+
+.pytest_tmp/

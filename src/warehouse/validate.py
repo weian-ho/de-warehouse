@@ -14,7 +14,8 @@ trade id it landed in bronze.
 
 import logging
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import date
 from typing import Any
 
 import psycopg
@@ -22,6 +23,7 @@ import psycopg
 from warehouse.client import AGG_TRADES_PATH
 from warehouse.errors import PermanentError, TransientError
 from warehouse.extract import DDL_HINT, SOURCE
+from warehouse.gold import day_window
 
 logger = logging.getLogger(__name__)
 
@@ -191,6 +193,172 @@ def validate_run(dsn: str, symbol: str, run_id: str | None = None) -> tuple[str,
         n_fail,
     )
     return run_id, results
+
+
+# ---- day checks (T073): is one UTC day of staging complete? ----------------------------------
+# Aggregate trade ids are gapless per symbol, so a complete day has no hole INSIDE it and no hole at
+# either EDGE: the last trade before the day is min_id - 1, the first trade after it is max_id + 1.
+# build_day's input gate sees only the inside; the edges are the gap T067 proved.
+#
+# An edge is only CHECKABLE when the neighbouring trade lies in the ADJACENT UTC day. If the nearest
+# earlier trade is weeks back, the missing ids between them are a coverage gap before the day - there
+# is no evidence they belong to the day itself (found on the first real run: 79,863,454 ids between
+# an old REST tail and a bulk-loaded 2026-12-18).
+DAY_US = 86_400_000_000
+
+
+@dataclass(frozen=True)
+class DayEvidence:
+    day: date
+    rows: int
+    min_id: int | None
+    max_id: int | None
+    prev_id: int | None  # nearest trade before the day; None = staging has nothing earlier
+    next_id: int | None  # nearest trade after the day; None = staging has nothing later
+    prev_ts_us: int | None = None  # its timestamp: decides whether the start edge is checkable
+    next_ts_us: int | None = None
+
+
+def prev_is_adjacent(ev: DayEvidence) -> bool:
+    """True if the nearest earlier trade is on the previous UTC day."""
+    return ev.prev_ts_us is not None and ev.prev_ts_us >= day_window(ev.day)["lo_us"] - DAY_US
+
+
+def next_is_adjacent(ev: DayEvidence) -> bool:
+    """True if the nearest later trade is on the next UTC day."""
+    return ev.next_ts_us is not None and ev.next_ts_us < day_window(ev.day)["hi_us"] + DAY_US
+
+
+def check_day_inside(target: str, ev: DayEvidence) -> CheckResult:
+    """PASS if the day has trades and no missing id between its first and last."""
+    if ev.rows == 0:
+        return CheckResult("day_inside", target, FAIL, f"{ev.day}: no trades", "> 0 trades")
+    return replace(check_volume(target, ev.rows, ev.min_id, ev.max_id), check="day_inside")
+
+
+def check_day_start(target: str, ev: DayEvidence) -> CheckResult:
+    """PASS if the trade before the day is min_id - 1. Not checkable (PASS, said so) if staging has
+    nothing on the previous day - a gap further back is a coverage gap, not this day's."""
+    if ev.min_id is None:
+        return CheckResult("day_start", target, FAIL, f"{ev.day}: no trades", "first id = previous id + 1")
+    if ev.prev_id is None:
+        return CheckResult("day_start", target, PASS, "nothing earlier in staging (not checkable)", "-")
+    if not prev_is_adjacent(ev):
+        return CheckResult(
+            "day_start",
+            target,
+            PASS,
+            f"nothing on the previous day (not checkable): coverage gap of {ev.min_id - ev.prev_id - 1:,} ids"
+            f" back to id {ev.prev_id}",
+            "-",
+        )
+    ok = ev.prev_id + 1 == ev.min_id
+    return CheckResult(
+        "day_start",
+        target,
+        PASS if ok else FAIL,
+        f"previous id {ev.prev_id}, first id {ev.min_id}",
+        f"first id = {ev.prev_id + 1}"
+        + ("" if ok else f" ({ev.min_id - ev.prev_id - 1} missing at the start)"),
+    )
+
+
+def check_day_end(target: str, ev: DayEvidence) -> CheckResult:
+    """PASS if the trade after the day is max_id + 1. Not checkable (PASS, said so) if staging has
+    nothing on the next day - a gap further on is a coverage gap, not this day's."""
+    if ev.max_id is None:
+        return CheckResult("day_end", target, FAIL, f"{ev.day}: no trades", "next id = last id + 1")
+    if ev.next_id is None:
+        return CheckResult("day_end", target, PASS, "nothing later in staging (not checkable)", "-")
+    if not next_is_adjacent(ev):
+        return CheckResult(
+            "day_end",
+            target,
+            PASS,
+            f"nothing on the next day (not checkable): coverage gap of {ev.next_id - ev.max_id - 1:,} ids"
+            f" up to id {ev.next_id}",
+            "-",
+        )
+    ok = ev.max_id + 1 == ev.next_id
+    return CheckResult(
+        "day_end",
+        target,
+        PASS if ok else FAIL,
+        f"last id {ev.max_id}, next id {ev.next_id}",
+        f"next id = {ev.max_id + 1}" + ("" if ok else f" ({ev.next_id - ev.max_id - 1} missing at the end)"),
+    )
+
+
+def check_day(target: str, ev: DayEvidence) -> list[CheckResult]:
+    return [check_day_inside(target, ev), check_day_start(target, ev), check_day_end(target, ev)]
+
+
+def day_proven_by_staging(ev: DayEvidence) -> bool:
+    """Stricter than check_day: BOTH neighbours must exist and join up. Only then has the REST stream
+    demonstrably passed through the whole day - a day with nothing before it may have started mid-day."""
+    return (
+        ev.rows > 0
+        and ev.prev_id is not None
+        and ev.next_id is not None
+        and ev.prev_id + 1 == ev.min_id
+        and ev.max_id + 1 == ev.next_id
+        and ev.rows == ev.max_id - ev.min_id + 1
+    )
+
+
+# Each part is a ts_us range on constants, so all of it uses the (symbol, ts_us) index.
+DAY_EVIDENCE_SQL = """
+SELECT d.rows_, d.min_id, d.max_id,
+       p.agg_trade_id AS prev_id, n.agg_trade_id AS next_id, p.ts_us AS prev_ts_us, n.ts_us AS next_ts_us
+FROM (SELECT count(*) AS rows_, min(agg_trade_id) AS min_id, max(agg_trade_id) AS max_id
+      FROM raw.binance_agg_trades
+      WHERE symbol = %(symbol)s AND ts_us >= %(lo_us)s AND ts_us < %(hi_us)s) d
+LEFT JOIN LATERAL (SELECT agg_trade_id, ts_us FROM raw.binance_agg_trades
+                   WHERE symbol = %(symbol)s AND ts_us < %(lo_us)s
+                   ORDER BY ts_us DESC, agg_trade_id DESC LIMIT 1) p ON true
+LEFT JOIN LATERAL (SELECT agg_trade_id, ts_us FROM raw.binance_agg_trades
+                   WHERE symbol = %(symbol)s AND ts_us >= %(hi_us)s
+                   ORDER BY ts_us, agg_trade_id LIMIT 1) n ON true
+"""
+
+
+def gather_day(conn: psycopg.Connection, symbol: str, day: date) -> DayEvidence:
+    """Read the day's evidence. Uses gold.day_window, so checks and builds share ONE day boundary."""
+    w = day_window(day)
+    row = conn.execute(
+        DAY_EVIDENCE_SQL, {"symbol": symbol, "lo_us": w["lo_us"], "hi_us": w["hi_us"]}
+    ).fetchone()
+    return DayEvidence(day, *row)
+
+
+def validate_day(dsn: str, symbol: str, day: date) -> tuple[DayEvidence, list[CheckResult]]:
+    """The three day checks for (symbol, day). Returns the evidence and the verdicts."""
+    try:
+        with psycopg.connect(dsn) as conn:
+            ev = gather_day(conn, symbol, day)
+    except psycopg.Error as exc:
+        first_line = str(exc).splitlines()[0]
+        if isinstance(exc, psycopg.errors.UndefinedTable):
+            raise PermanentError(f"{first_line} - {DDL_HINT} and sql/ddl/02_raw_binance.sql") from exc
+        if isinstance(exc, psycopg.OperationalError):
+            raise TransientError(f"database unavailable: {first_line}") from exc
+        raise PermanentError(f"database error: {first_line}") from exc
+    results = check_day(f"{symbol}/{day}", ev)
+    logger.info(
+        "%s %s: %s rows, ids %s..%s, previous %s, next %s -> %s",
+        symbol,
+        day,
+        ev.rows,
+        ev.min_id,
+        ev.max_id,
+        ev.prev_id,
+        ev.next_id,
+        ", ".join(f"{r.check} {r.status}" for r in results),
+    )
+    for r in results:  # passing, but the operator should know history has a hole next to this day
+        if "coverage gap" in r.observed:
+            logger.warning("%s %s %s: %s", symbol, day, r.check, r.observed)
+    return ev, results
 
 
 def format_summary(run_id: str, results: list[CheckResult]) -> str:

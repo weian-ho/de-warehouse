@@ -183,3 +183,56 @@ setup.execute("DROP TABLE public.demo_events")
 | BTCUSDT | 2024-12-26 … 2025-01-01 (7) | … | … | … | 0 | 0 | 0 | 7 / 7 |
 
 Backfill re-run: `0 new` on every day. Build time: … s/day (ETHBTC), … s/day (BTCUSDT).
+
+### T073b — Distinguishing Daily Completeness from Historical Coverage
+
+#### Observed incident
+
+During the first automated Airflow execution, the BTCUSDT daily
+file for 2026-12-18 was successfully loaded into staging.
+
+- Trade count: 1,464,567
+- Internal trade ID continuity: PASS
+- Start boundary validation: FAIL
+- Historical ID gap: 79,863,454
+
+Gold publication was correctly blocked, but the validation
+failure exposed a flaw in the completeness contract.
+
+#### Root cause
+
+The original validator compared the first trade of the target
+day with the nearest earlier trade in staging, regardless of
+its event date.
+
+This implicitly assumed that staging maintained one continuous
+historical timeline, contradicting the warehouse's support for
+independent historical backfills.
+
+#### Architectural decision
+
+Retrieve both the trade IDs and timestamps of neighbouring trades.
+
+A boundary is checkable only when the neighbouring trade
+belongs to the immediately adjacent UTC day.
+
+| Boundary evidence | Decision |
+|---|---|
+| Adjacent neighbour, consecutive IDs | PASS |
+| Adjacent neighbour, non-consecutive IDs | FAIL |
+| Non-adjacent or unavailable neighbour | Not checkable; operational PASS |
+
+Historical coverage gaps remain observable through logging
+and should be managed separately from daily publication.
+
+#### Trade-off
+
+This design supports independently loaded historical periods
+without requiring a globally continuous staging dataset.
+
+However, it retains strict validation when adjacent-day
+evidence exists, even when the gap may belong to the
+neighbouring day rather than the target day.
+
+Complete historical coverage monitoring remains a separate
+responsibility for future pipeline development.

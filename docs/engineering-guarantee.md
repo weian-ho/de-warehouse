@@ -142,7 +142,36 @@ max(agg_trade_id)
 
 Reminder: Gold should reset together with watermark
 
+### Daily Completeness and Boundary Validation (T067, T073, T073b)
 
+The pipeline distinguishes daily trade completeness from historical
+coverage completeness.
+
+Before publishing a symbol-day into Gold, staging must satisfy:
+
+- Internal trade ID continuity: count = max_id - min_id + 1.
+- Start boundary continuity when the previous available trade
+  belongs to the immediately preceding UTC day.
+- End boundary continuity when the next available trade belongs
+  to the immediately following UTC day.
+
+A missing or non-adjacent neighbour is reported as an uncheckable
+boundary rather than a validation failure. Historical coverage gaps
+are logged for investigation.
+
+A failed applicable completeness check raises a PermanentError,
+preventing downstream Gold publication without automatic retries.
+
+Limitations:
+- Internal continuity alone cannot detect missing trades at the
+  beginning or end of an isolated day.
+- A partially loaded adjacent day may cause a complete target day
+  to fail validation.
+- Passing daily validation does not guarantee complete historical
+  coverage.
+
+The pipeline deliberately fails closed when an applicable
+boundary check detects a gap.
 
 
 

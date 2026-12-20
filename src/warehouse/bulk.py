@@ -15,24 +15,28 @@ later (transform.normalise_ts_to_us, used from T030).
 """
 
 import csv
+import hashlib
 import io
 import logging
+import os
 import time
 import zipfile
 from collections.abc import Iterator
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import InvalidOperation
 from itertools import islice
 from pathlib import Path
 from typing import IO
 
 import psycopg
+import requests
 from psycopg import sql
 
-from warehouse.errors import PermanentError, TransientError
+from warehouse.errors import PermanentError, TransientError, WarehouseError
 from warehouse.load import DEFAULT_TARGET, INSERT_SQL, parse_trade
 from warehouse.transform import parse_bool
+from warehouse.validate import day_proven_by_staging, gather_day
 
 logger = logging.getLogger(__name__)
 
@@ -129,6 +133,8 @@ def load_zip(
 
 
 BULK_SOURCE = "binance_bulk"
+# repo-root data/binance, wherever the command runs from (T073; the CLI default used to be cwd-relative)
+DEFAULT_DATA_DIR = Path(__file__).resolve().parents[2] / "data" / "binance"
 CHUNK_ROWS = 50_000  # rows per executemany: keeps memory flat on million-row days
 
 
@@ -247,3 +253,150 @@ def run_backfill(dsn: str, symbol: str, start: date, end: date, data_dir: Path) 
                 sum(r.inserted for r in results),
             )
     return results
+
+
+# ---- T073: download one day, and make sure a day is in staging --------------------------------
+# A missing daily file means "not published yet" for a recent day but "never" for an old one.
+# Only code that knows the day can tell which, so the classification lives here, not in the caller.
+PUBLISH_GRACE = timedelta(hours=48)  # after day + 1 + this, a missing file is permanent
+DOWNLOAD_TIMEOUT = (3.05, 60)  # (connect, read) seconds; a day file is tens of MB
+
+
+def bulk_url(base_url: str, symbol: str, day: date) -> str:
+    return (
+        f"{base_url.rstrip('/')}/data/spot/daily/aggTrades/{symbol}/{symbol}-aggTrades-{day.isoformat()}.zip"
+    )
+
+
+def missing_file_error(symbol: str, day: date, now: datetime) -> WarehouseError:
+    """404/403 for a day file -> TransientError while it may still be published, else PermanentError.
+
+    `now` is wall-clock time on purpose: the question is "is it late YET?", which is about the present,
+    not about which day to process (that comes from the data interval and is passed in as `day`).
+    """
+    due = datetime.combine(day + timedelta(days=1), datetime.min.time(), tzinfo=UTC) + PUBLISH_GRACE
+    if now < due:
+        return TransientError(
+            f"{symbol} {day}: daily file not published yet (treated as late after {due:%Y-%m-%d %H:%M} UTC)"
+        )
+    return PermanentError(f"{symbol} {day}: no daily file, and it was due by {due:%Y-%m-%d %H:%M} UTC")
+
+
+def _get(session: requests.Session, url: str, symbol: str, day: date, now: datetime, stream: bool = False):
+    """One GET, classified like client._send_once: transient, missing (by age), or permanent."""
+    try:
+        resp = session.get(url, timeout=DOWNLOAD_TIMEOUT, stream=stream)
+    except (requests.ConnectionError, requests.Timeout) as exc:
+        raise TransientError(f"{url}: {type(exc).__name__}") from exc
+    if resp.status_code in (403, 404):  # S3-style hosts answer 403 for a key that does not exist
+        raise missing_file_error(symbol, day, now)
+    if resp.status_code == 429 or resp.status_code >= 500:
+        raise TransientError(f"{url}: HTTP {resp.status_code}")
+    if resp.status_code >= 400:
+        raise PermanentError(f"{url}: HTTP {resp.status_code}")
+    return resp
+
+
+def download_day(
+    base_url: str,
+    symbol: str,
+    day: date,
+    data_dir: Path = DEFAULT_DATA_DIR,
+    now: datetime | None = None,
+    session: requests.Session | None = None,
+) -> Path:
+    """Download {symbol}-aggTrades-{day}.zip into data_dir after checking its published sha256.
+
+    A file is only ever renamed to its final name AFTER the checksum matched, so a zip that exists
+    under its real name is complete (day_files() and backfill can trust is_file()).
+    """
+    target = data_dir / f"{symbol}-aggTrades-{day.isoformat()}.zip"
+    if target.is_file():
+        logger.info("%s already downloaded", target.name)
+        return target
+    now = now or datetime.now(UTC)
+    url = bulk_url(base_url, symbol, day)
+    own_session = session is None
+    session = session or requests.Session()
+    part = target.with_name(target.name + ".part")
+    try:
+        checksum_text = _get(session, url + ".CHECKSUM", symbol, day, now).text
+        expected = checksum_text.split()[0].lower() if checksum_text.split() else ""
+        if len(expected) != 64:
+            raise TransientError(f"{url}.CHECKSUM: unexpected content {checksum_text[:80]!r}")
+        data_dir.mkdir(parents=True, exist_ok=True)
+        digest = hashlib.sha256()
+        with _get(session, url, symbol, day, now, stream=True) as resp, part.open("wb") as fh:
+            for block in resp.iter_content(chunk_size=1 << 20):
+                fh.write(block)
+                digest.update(block)
+        if digest.hexdigest() != expected:
+            raise TransientError(f"{target.name}: sha256 mismatch - download corrupted, will fetch again")
+        os.replace(part, target)  # atomic on the same filesystem
+        target.with_name(target.name + ".CHECKSUM").write_text(checksum_text, encoding="utf-8")
+    except requests.RequestException as exc:  # a stream cut off part-way
+        raise TransientError(f"{url}: {type(exc).__name__}: {exc}") from exc
+    finally:
+        part.unlink(missing_ok=True)
+        if own_session:
+            session.close()
+    logger.info("downloaded %s (%s bytes, sha256 ok)", target.name, target.stat().st_size)
+    return target
+
+
+def ensure_day(
+    dsn: str,
+    symbol: str,
+    day: date,
+    base_url: str,
+    data_dir: Path = DEFAULT_DATA_DIR,
+    now: datetime | None = None,
+) -> str:
+    """Make sure `day` has ARRIVED in staging. Returns how: 'staging' or 'bulk'.
+
+    1. If staging already holds the day with BOTH neighbours joined up, the REST tail has passed
+       through it completely: nothing to do.
+    2. Otherwise load the day's bulk file (ON CONFLICT DO NOTHING fills holes, never duplicates).
+    3. A file that is not published yet raises TransientError - the caller's retry is the poll.
+    Correctness is NOT judged here: validate_day does that, fail-closed, afterwards.
+    """
+    try:
+        with psycopg.connect(dsn) as conn:
+            ev = gather_day(conn, symbol, day)
+        if day_proven_by_staging(ev):
+            logger.info(
+                "%s %s: already complete in staging (%s trades, ids %s..%s)",
+                symbol,
+                day,
+                ev.rows,
+                ev.min_id,
+                ev.max_id,
+            )
+            return "staging"
+        logger.info(
+            "%s %s: not proven by staging (%s rows, previous %s, next %s) - loading the daily file",
+            symbol,
+            day,
+            ev.rows,
+            ev.prev_id,
+            ev.next_id,
+        )
+        path = download_day(base_url, symbol, day, data_dir, now)
+        with psycopg.connect(dsn) as conn:
+            offered, inserted = backfill_day(conn, path, symbol)
+    except psycopg.Error as exc:
+        first = str(exc).splitlines()[0]
+        if isinstance(exc, psycopg.errors.UndefinedTable):
+            raise PermanentError(f"{first} - run sql/ddl/02_raw_binance.sql") from exc
+        if isinstance(exc, psycopg.OperationalError):
+            raise TransientError(f"database unavailable: {first}") from exc
+        raise PermanentError(f"database error: {first}") from exc
+    logger.info(
+        "%s %s: daily file loaded, %s rows offered, %s new in %s",
+        symbol,
+        day,
+        offered,
+        inserted,
+        DEFAULT_TARGET,
+    )
+    return "bulk"
