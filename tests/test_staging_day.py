@@ -13,8 +13,14 @@ from warehouse.validate import FAIL, PASS, DayEvidence, check_day, day_proven_by
 D = date(2024, 12, 10)
 
 
-def ev(rows, min_id, max_id, prev_id, next_id) -> DayEvidence:
-    return DayEvidence(D, rows, min_id, max_id, prev_id, next_id)
+LO = 1_733_788_800_000_000  # 2024-12-10 00:00 UTC in µs
+HI = LO + 86_400_000_000
+NEAR_PREV, NEAR_NEXT = LO - 1_000_000, HI + 1_000_000  # 1 s before / after the day: adjacent days
+FAR_PREV, FAR_NEXT = LO - 30 * 86_400_000_000, HI + 30 * 86_400_000_000  # 30 days away
+
+
+def ev(rows, min_id, max_id, prev_id, next_id, prev_ts=NEAR_PREV, next_ts=NEAR_NEXT) -> DayEvidence:
+    return DayEvidence(D, rows, min_id, max_id, prev_id, next_id, prev_ts, next_ts)
 
 
 # ---- check_day: is the day correct? (validate_staging) ------------------------------------------
@@ -27,6 +33,11 @@ def ev(rows, min_id, max_id, prev_id, next_id) -> DayEvidence:
         (ev(100, 1000, 1099, 999, 1101), [PASS, PASS, FAIL]),  # last trade of the day missing
         (ev(100, 1000, 1099, None, None), [PASS, PASS, PASS]),  # no neighbours: edges not checkable
         (ev(0, None, None, 999, 1000), [FAIL, FAIL, FAIL]),  # no trades at all
+        # neighbours weeks away: the missing ids are a coverage gap OUTSIDE the day, not checkable
+        (ev(100, 1000, 1099, 500, 1100, prev_ts=FAR_PREV), [PASS, PASS, PASS]),  # the 2026-12-18 case
+        (ev(100, 1000, 1099, 999, 5000, next_ts=FAR_NEXT), [PASS, PASS, PASS]),
+        # ... but a gap to a neighbour on the ADJACENT day is still caught
+        (ev(100, 1000, 1099, 500, 1100, prev_ts=NEAR_PREV), [PASS, FAIL, PASS]),
     ],
 )
 def test_check_day(evidence, expected):
@@ -41,6 +52,7 @@ def test_check_day(evidence, expected):
         (ev(100, 1000, 1099, None, 1100), False),  # nothing before: the tail may have started mid-day
         (ev(100, 1001, 1100, 999, 1101), False),  # a neighbour exists but doesn't join (first trade missing)
         (ev(100, 1000, 1099, 999, 1101), False),  # ... or the last trade is missing
+        (ev(100, 1000, 1099, 500, 1100, prev_ts=FAR_PREV), False),  # far neighbour: not proven, load the file
         (ev(100, 1000, 1099, 999, None), False),  # nothing after: the day may not be over in staging
         (ev(99, 1000, 1099, 999, 1100), False),
         (ev(0, None, None, 999, 1000), False),
