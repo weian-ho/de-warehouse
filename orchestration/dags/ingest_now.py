@@ -18,7 +18,7 @@ from datetime import UTC, timedelta
 import pendulum
 from airflow.sdk import Param, dag, get_current_context, task
 from airflow.sdk.exceptions import AirflowSkipException
-from warehouse_airflow import DEFAULT_ARGS, load_settings, run_symbol, tracked
+from warehouse_airflow import DEFAULT_ARGS, alert_on_failure, load_settings, run_symbol, tracked
 
 from warehouse.cli import run_ingest
 from warehouse.client import BinanceClient
@@ -36,6 +36,7 @@ MAX_PAGES_PER_RUN = 300
     catchup=False,
     max_active_runs=1,
     default_args=DEFAULT_ARGS,
+    on_failure_callback=alert_on_failure,
     params={
         "symbol": Param(None, type=["null", "string"], description="default: first symbol in config.yaml")
     },

@@ -25,7 +25,7 @@ from datetime import timedelta
 
 import pendulum
 from airflow.sdk import CronDataIntervalTimetable, Param, dag, get_current_context, task
-from warehouse_airflow import DEFAULT_ARGS, day_task
+from warehouse_airflow import DEFAULT_ARGS, alert_on_failure, alert_warning, day_task
 
 from warehouse.bulk import ensure_day
 from warehouse.errors import PermanentError
@@ -41,6 +41,7 @@ from warehouse.validate import FAIL, PASS, blocking, format_summary, run_quality
     catchup=False,  # history goes through `airflow backfill create`, deliberately
     max_active_runs=1,
     default_args=DEFAULT_ARGS,
+    on_failure_callback=alert_on_failure,
     params={
         "symbol": Param(None, type=["null", "string"], description="default: first symbol in config.yaml")
     },
@@ -92,16 +93,19 @@ def build_gold_daily():
 
     @task(execution_timeout=timedelta(minutes=15))
     def quality_gate() -> dict:
-        with day_task(get_current_context()) as t:
+        ctx = get_current_context()
+        with day_task(ctx) as t:
             results = run_quality_gate(t.dsn, t.symbol, t.day, t.run_id)
             if blocked := blocking(results):
                 # PermanentError -> AirflowFailException: re-running the same query on the same data
                 # gives the same answer. The verdicts are already committed.
                 raise PermanentError("quality gate blocked:\n" + format_summary(t.run_id, blocked))
-            return {
-                "passed": sum(r.status == PASS for r in results),
-                "warnings": [r.check for r in results if r.status != PASS],
-            }
+        if warnings := [r for r in results if r.status != PASS]:  # T076: warn = publish, but tell someone
+            alert_warning(ctx, format_summary(t.run_id, warnings), t.day, t.symbol)
+        return {
+            "passed": sum(r.status == PASS for r in results),
+            "warnings": [r.check for r in warnings],
+        }
 
     ensure_staging() >> validate_staging() >> apply_dim_snapshots() >> build_gold_day() >> quality_gate()
 

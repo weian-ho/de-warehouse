@@ -14,12 +14,15 @@ The A1 error taxonomy, one level up:
 
 Every task body runs inside day_task() or tracked(), which also records the attempt in
 meta.pipeline_runs (T078).
+
+A FAILED RUN posts one message to the webhook in ALERT_WEBHOOK_URL (T079). Retries are silent.
 """
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
@@ -27,17 +30,11 @@ from typing import Any
 from airflow.sdk.exceptions import AirflowFailException
 from pydantic import ValidationError
 
-from warehouse.config import Settings, get_settings
-from warehouse.errors import Banned, PermanentError
-from warehouse.runs import Run, record_run
+from warehouse.config import AlertSettings, Settings, get_settings
+from warehouse.errors import Banned, PermanentError, WarehouseError
+from warehouse.runs import Problem, Run, record_run, run_problems, send_alert
 
-# The plan's defaults. retry_exponential_backoff=True is read as a multiplier of 2.0 (verified in
-# Airflow 3.4.0): with the default retry_delay of 5 min the waits are 5-10 min, then 10-20 min.
-DEFAULT_ARGS: dict[str, Any] = {
-    "owner": "de-warehouse",
-    "retries": 2,
-    "retry_exponential_backoff": True,
-}
+logger = logging.getLogger(__name__)
 
 
 @contextmanager
@@ -143,3 +140,75 @@ def day_task(context: Any) -> Iterator[DayTask]:
     day, symbol = interval_day(context), run_symbol(context, settings)
     with tracked(context, dsn, day, symbol) as run:
         yield DayTask(settings, dsn, day, symbol, context["run_id"], run)
+
+
+# ---- alerts (T079) ----------------------------------------------------------------------------------
+MAX_ERROR_IN_ALERT = 1200  # leaves room for the run and the link, which must never be cut off
+
+
+def alert_message(
+    context: Any, headline: str, detail: str, day: Any = None, symbol: str | None = None
+) -> str:
+    """What a person needs first: what, which day, why, and where to look."""
+    ti = context.get("ti")
+    lines = [f"{headline}: {ti.dag_id if ti else context['dag'].dag_id}"]
+    with suppress(Exception):  # ingest_now has no single day
+        day = day or interval_day(context)
+    if day:
+        lines.append(f"day {day}" + (f", {symbol}" if symbol else ""))
+    if len(detail) > MAX_ERROR_IN_ALERT:
+        detail = detail[:MAX_ERROR_IN_ALERT] + " ..."
+    lines += ["```" + detail.replace("```", "'''") + "```", f"run {context['run_id']}"]
+    if ti:
+        lines.append(f"log {ti.log_url}")
+    return "\n".join(lines)
+
+
+def _send(message: str) -> None:
+    url = AlertSettings().alert_webhook_url
+    send_alert(url.get_secret_value() if url else None, message)
+
+
+def alert_on_failure(context: Any) -> None:
+    """The DAGs' on_failure_callback: one alert per failed RUN, sent by the DAG PROCESSOR container.
+
+    On the DAG, not in default_args, because of how tasks can die. When only the task's process is
+    killed (out of memory), Airflow marks the task failed but runs NO task callback at all. The run
+    still fails, so this one is always called (both verified on Airflow 3.4.0).
+
+    A DAG callback is not given the error. meta.pipeline_runs has it (T078), and a row left on
+    'running' there is what tells us a task died without a word.
+    """
+    problems: list[Problem] = []
+    ti = context.get("ti")
+    try:
+        dsn = load_settings().dsn.get_secret_value()
+        problems = run_problems(dsn, context["dag"].dag_id, context["run_id"])
+        detail = "\n".join(str(p) for p in problems) or (
+            f"{ti.task_id if ti else 'a task'} failed before it was recorded. Check .env / config.yaml, then the log."
+        )
+    except Exception as exc:  # the database may be the very thing that is down: alert all the same
+        why = str(exc) if isinstance(exc, (WarehouseError, AirflowFailException)) else type(exc).__name__
+        detail = f"{ti.task_id if ti else 'a task'} failed; no details, because: {why}"
+    first = problems[0] if problems else None
+    try:
+        _send(alert_message(context, "FAILED", detail, first and first.day, first and first.symbol))
+    except Exception as exc:
+        logger.error("alert NOT sent, could not build it: %s", type(exc).__name__)
+
+
+def alert_warning(context: Any, detail: str, day: date, symbol: str) -> None:
+    """Something a person should know about that did not stop the run. Sent by the task itself."""
+    try:
+        _send(alert_message(context, "WARNING", detail, day, symbol))
+    except Exception as exc:  # the task has succeeded, and that must stand
+        logger.error("alert NOT sent, could not build it: %s", type(exc).__name__)
+
+
+# The plan's defaults. retry_exponential_backoff=True is read as a multiplier of 2.0 (verified in
+# Airflow 3.4.0): with the default retry_delay of 5 min the waits are 5-10 min, then 10-20 min.
+DEFAULT_ARGS: dict[str, Any] = {
+    "owner": "de-warehouse",
+    "retries": 2,
+    "retry_exponential_backoff": True,
+}

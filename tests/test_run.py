@@ -1,19 +1,24 @@
-"""T078: the run log (meta.pipeline_runs) and the two views on it.
+"""T078: the run log (meta.pipeline_runs) and the two views on it. T079: posting an alert.
 
-Everything except the first test needs Postgres (make up); without it those tests are SKIPPED, not failed.
+The first test and the alert tests need nothing. The rest need Postgres (make up); without it they are
+SKIPPED, not failed.
 """
 
+import json
+import logging
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import psycopg
 import pytest
+import requests
+import responses
 from psycopg.conninfo import make_conninfo
 from psycopg.rows import dict_row
 
-from warehouse.config import get_settings
+from warehouse.config import AlertSettings, get_settings
 from warehouse.errors import Banned, PermanentError, RateLimited, TransientError
-from warehouse.runs import failure_status, record_run
+from warehouse.runs import alert_payload, failure_status, record_run, run_problems, send_alert
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNS_DB = "warehouse_runs_test"  # its own database: never the real one, never another test module's
@@ -39,6 +44,73 @@ class Killed(BaseException):
 )
 def test_failure_status(exc, attempt, status):
     assert failure_status(exc, attempt, max_attempts=3) == status
+
+
+# ---------------------------------------------------------------- T079: alerts
+SECRET = "T000/B000/XXXXsecretXXXX"
+SLACK = f"https://hooks.slack.com/services/{SECRET}"
+DISCORD = "https://discord.com/api/webhooks/1/XXXXsecretXXXX"
+
+
+def test_each_service_gets_its_own_field():
+    assert alert_payload(SLACK, "a < b & c") == {"text": "a &lt; b &amp; c"}
+    assert alert_payload(DISCORD, "@everyone") == {"content": "@everyone", "allowed_mentions": {"parse": []}}
+
+
+def test_a_long_message_fits_discords_limit():
+    assert len(alert_payload(DISCORD, "x" * 5000)["content"]) <= 2000
+
+
+@pytest.mark.parametrize("status", [200, 204])  # Slack answers 200, Discord 204
+@responses.activate
+def test_accepted_at_the_first_attempt(status):
+    responses.post(SLACK, status=status)
+    assert send_alert(SLACK, "hello") is True
+    assert [json.loads(c.request.body) for c in responses.calls] == [{"text": "hello"}]
+
+
+@responses.activate
+def test_busy_then_accepted():
+    waits = []
+    responses.post(SLACK, status=429, headers={"Retry-After": "7"})
+    responses.post(SLACK, status=503)
+    responses.post(SLACK, status=200)
+    assert send_alert(SLACK, "hello", sleep=waits.append) is True
+    assert waits == [5.0, 4.0]  # Retry-After is capped: Airflow stops a slow callback
+
+
+@pytest.mark.parametrize(
+    "answer, attempts",
+    [
+        ({"status": 500}, 3),
+        ({"status": 404}, 1),  # the webhook was deleted: asking again won't bring it back
+        ({"status": 302, "headers": {"Location": "https://elsewhere.example"}}, 1),
+        ({"body": requests.ConnectionError(f"Max retries exceeded with url: /services/{SECRET}")}, 3),
+    ],
+)
+@responses.activate
+def test_a_failed_alert_is_logged_without_the_secret_and_never_raises(caplog, answer, attempts):
+    responses.post(SLACK, **answer)
+    with caplog.at_level(logging.DEBUG):
+        assert send_alert(SLACK, "build failed", sleep=lambda s: None) is False
+    assert len(responses.calls) == attempts
+    assert "alert NOT sent" in caplog.text and "build failed" in caplog.text  # the message is not lost
+    assert "secret" not in caplog.text
+
+
+@pytest.mark.parametrize("url", [None, "", "hooks.slack.com/services/XXXXsecretXXXX", "https://"])
+def test_a_missing_or_malformed_url_is_an_error_in_the_log(caplog, url):
+    assert send_alert(url, "build failed", sleep=lambda s: None) is False
+    assert "alert NOT sent" in caplog.text and "secret" not in caplog.text
+
+
+def test_alert_settings_work_without_any_database_settings(monkeypatch):
+    for name in ("USER", "PASSWORD", "DB", "HOST", "PORT"):
+        monkeypatch.delenv(f"POSTGRES_{name}", raising=False)
+    monkeypatch.setenv("ALERT_WEBHOOK_URL", SLACK)
+    settings = AlertSettings()
+    assert settings.alert_webhook_url.get_secret_value() == SLACK
+    assert "secret" not in repr(settings)
 
 
 # ---------------------------------------------------------------- fixtures: a real database
@@ -274,6 +346,26 @@ def test_a_dirty_day(conn):
     step(conn, "build_gold_day", "success", 20)
     gold(conn, 19, status="dirty")
     assert screen(conn)["build_status"] == "dirty"
+
+
+def test_run_problems_names_what_is_wrong_and_nothing_else(dsn, conn):
+    step(conn, "fixed_by_retry", "retry", 50, attempt=1, error="TransientError: blip")
+    step(conn, "fixed_by_retry", "success", 40, attempt=2)
+    step(conn, "skipped_one", "skipped", 40, error="nothing new")
+    step(conn, "refused", "failed", 30, error="PermanentError: hole")
+    step(conn, "killed", "running", 20)
+    step(conn, "refused", "failed", 10, dag="ingest_now", error="another DAG, same run_id")
+    problems = run_problems(dsn, DAG, "run1")
+    assert [str(p) for p in problems] == [
+        "refused, attempt 1: PermanentError: hole",
+        "killed, attempt 1: died without reporting an error (killed, out of memory, or container stopped)",
+    ]
+    assert (problems[0].day, problems[0].symbol) == (YESTERDAY, "X")
+
+
+def test_run_problems_without_a_database():
+    with pytest.raises(TransientError, match="cannot read meta.pipeline_runs"):
+        run_problems("host=127.0.0.1 port=1 dbname=x user=x", DAG, "run1")
 
 
 def test_two_dags_with_the_same_run_id_are_not_mixed(conn):
