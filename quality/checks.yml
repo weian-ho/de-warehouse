@@ -15,11 +15,9 @@
 #
 # Queries run in one READ ONLY transaction: every check sees the same data, and none can change it.
 # sum() is deliberately NOT wrapped in coalesce(..., 0): on an empty day 0 = 0 would pass, NULL fails.
-#
-# Not here yet: quarantine rate. There is no quarantine table until T080; it is added there.
 
 checks:
-  # ---- consistency: gold must reconcile to staging (model.md section 7) ----------------------
+  # ---- consistency: staging = gold + rejects (model.md section 7; rejects since T080) ---------
   - name: volume_equals_staging_qty
     severity: error
     sql: |
@@ -31,8 +29,12 @@ checks:
           FROM gold.fact_market_minute m JOIN gold.dim_venue v USING (venue_key)
           WHERE v.venue_code = 'binance' AND m.symbol = %(symbol)s
             AND m.minute_utc >= %(day_start)s AND m.minute_utc < %(day_end)s
+      ), rejects AS (
+          SELECT coalesce(sum(qty), 0) AS qty FROM quarantine.trade_rejects
+          WHERE symbol = %(symbol)s AND ts_us >= %(lo_us)s AND ts_us < %(hi_us)s
       )
-      SELECT minutes.qty, staging.qty, minutes.qty = staging.qty FROM minutes, staging
+      SELECT minutes.qty + rejects.qty, staging.qty, minutes.qty + rejects.qty = staging.qty
+      FROM minutes, staging, rejects
 
   - name: rows_equal_staging_rows
     severity: error
@@ -50,11 +52,14 @@ checks:
           FROM gold.fact_market_minute m JOIN gold.dim_venue v USING (venue_key)
           WHERE v.venue_code = 'binance' AND m.symbol = %(symbol)s
             AND m.minute_utc >= %(day_start)s AND m.minute_utc < %(day_end)s
+      ), rejects AS (
+          SELECT count(*) AS n FROM quarantine.trade_rejects
+          WHERE symbol = %(symbol)s AND ts_us >= %(lo_us)s AND ts_us < %(hi_us)s
       )
-      SELECT format('fact_trade %%s, minutes %%s', trades.n, coalesce(minutes.n::text, 'none')),
+      SELECT format('fact_trade %%s, minutes %%s, rejects %%s', trades.n, coalesce(minutes.n::text, 'none'), rejects.n),
              format('%%s, more than 0', staging.n),
-             staging.n > 0 AND trades.n = staging.n AND minutes.n = staging.n
-      FROM staging, trades, minutes
+             staging.n > 0 AND trades.n + rejects.n = staging.n AND minutes.n + rejects.n = staging.n
+      FROM staging, trades, minutes, rejects
 
   - name: trade_count_equals_staging_fills
     severity: error
@@ -67,8 +72,12 @@ checks:
           FROM gold.fact_market_minute m JOIN gold.dim_venue v USING (venue_key)
           WHERE v.venue_code = 'binance' AND m.symbol = %(symbol)s
             AND m.minute_utc >= %(day_start)s AND m.minute_utc < %(day_end)s
+      ), rejects AS (
+          SELECT coalesce(sum(last_trade_id - first_trade_id + 1), 0) AS fills FROM quarantine.trade_rejects
+          WHERE symbol = %(symbol)s AND ts_us >= %(lo_us)s AND ts_us < %(hi_us)s
       )
-      SELECT minutes.fills, staging.fills, minutes.fills = staging.fills FROM minutes, staging
+      SELECT minutes.fills + rejects.fills, staging.fills, minutes.fills + rejects.fills = staging.fills
+      FROM minutes, staging, rejects
 
   # ---- uniqueness ----------------------------------------------------------------------------
   # The primary keys already prevent this. The check exists to notice if a key is ever dropped
@@ -101,6 +110,22 @@ checks:
       SELECT n, hi - lo + 1, n = hi - lo + 1 FROM s
 
   # ---- validity ------------------------------------------------------------------------------
+  # Impossible trades are already kept out of gold. This makes sure somebody hears about it: Binance
+  # does not sell at -5, so a reject most likely means the parser or the file format is wrong.
+  - name: quarantined_trades
+    severity: error
+    params: {max_rejects: 0}
+    sql: |
+      WITH r AS (
+          SELECT reason_code, count(*) AS n, min(agg_trade_id) AS first_id FROM quarantine.trade_rejects
+          WHERE symbol = %(symbol)s AND ts_us >= %(lo_us)s AND ts_us < %(hi_us)s
+          GROUP BY reason_code
+      )
+      SELECT coalesce(string_agg(format('%%s x %%s (first id %%s)', n, reason_code, first_id), ', ' ORDER BY reason_code), '0'),
+             format('at most %%s', %(max_rejects)s::int),
+             coalesce(sum(n), 0) <= %(max_rejects)s
+      FROM r
+
   # A trade on -1 is kept, and the day can be rebuilt once the snapshot arrives: so warn, not error.
   - name: unknown_instrument_pct
     severity: warn
