@@ -45,6 +45,7 @@ x-airflow-common:
     # read live, so editing it needs a restart, not a rebuild
     - ../data/binance:/opt/warehouse/data/binance
     - ../config.yaml:/opt/warehouse/config.yaml:ro
+    - ../quality:/opt/warehouse/quality:ro
   user: "${AIRFLOW_UID:-50000}:0"
   depends_on:
     &airflow-common-depends-on

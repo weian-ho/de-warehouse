@@ -10,6 +10,8 @@ uv run warehouse load --run-id RUN [--symbol S] [--table schema.table] [--no-wat
 uv run warehouse validate [--symbol S] [--run-id RUN]
 uv run warehouse backfill --start YYYY-MM-DD --end YYYY-MM-DD [--symbol S] [--data-dir DIR]
 uv run warehouse load-instruments [--page-id N]
+uv run warehouse build-gold --day D | --start D --end D [--symbol S]
+uv run warehouse quality-gate --day D [--symbol S]
 """
 
 import argparse
@@ -29,7 +31,7 @@ from warehouse.gold import run_build_gold
 from warehouse.load import LoadResult, load_run
 from warehouse.log import new_run_id, setup_logging
 from warehouse.scd2 import run_scd2
-from warehouse.validate import FAIL, format_summary, validate_run
+from warehouse.validate import FAIL, blocking, format_summary, run_quality_gate, validate_run
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +100,9 @@ def build_parser() -> argparse.ArgumentParser:
     when.add_argument("--start", type=date.fromisoformat, help="first UTC day of a range (with --end)")
     bg.add_argument("--end", type=date.fromisoformat, help="last UTC day of the range, inclusive")
     bg.add_argument("--symbol", default=None, help="default: first symbol in config.yaml")
+    qg = sub.add_parser("quality-gate", help="run quality/checks.yml for one built day; exit 1 if it blocks")
+    qg.add_argument("--day", type=date.fromisoformat, required=True, help="one UTC day, YYYY-MM-DD")
+    qg.add_argument("--symbol", default=None, help="default: first symbol in config.yaml")
     return parser
 
 
@@ -236,6 +241,15 @@ def main(argv: list[str] | None = None) -> int:
             run_build_gold(
                 settings.dsn.get_secret_value(), start, end, args.symbol or settings.symbols[0], run_id
             )
+
+        elif args.command == "quality-gate":
+            results = run_quality_gate(
+                settings.dsn.get_secret_value(), args.symbol or settings.symbols[0], args.day, run_id
+            )
+            print(format_summary(run_id, results))
+            if blocked := [r.check for r in blocking(results)]:
+                logger.error("command=quality-gate: blocked by %s", blocked)
+                return 1
 
         elif args.command == "validate":
             used_run, results = validate_run(

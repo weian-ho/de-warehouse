@@ -29,3 +29,19 @@ CREATE TABLE IF NOT EXISTS meta.ingest_state (
     updated_at         TIMESTAMPTZ  NOT NULL DEFAULT now(),
     PRIMARY KEY (source, symbol)
 );
+
+
+-- T077: every quality-gate verdict, passes included. Append-only: clearing and re-running a DAG run
+-- keeps its run_id, so the FAIL before a repair and the PASS after it must both survive.
+CREATE TABLE IF NOT EXISTS meta.check_results (
+    id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    checked_at  timestamptz NOT NULL DEFAULT now(),
+    run_id      text        NOT NULL,
+    day         date        NOT NULL,
+    symbol      text        NOT NULL,
+    check_name  text        NOT NULL,   -- "check" is a reserved word in SQL
+    severity    text        NOT NULL CHECK (severity IN ('error', 'warn')),
+    status      text        NOT NULL CHECK (status IN ('PASS', 'FAIL', 'ERROR')),
+    observed    text        NOT NULL,
+    expected    text        NOT NULL
+);

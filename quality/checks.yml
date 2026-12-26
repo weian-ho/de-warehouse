@@ -1,0 +1,137 @@
+# quality/checks.yml (T077): the checks quality_gate runs for ONE symbol and ONE UTC day.
+#
+# Contract: each `sql` returns exactly ONE row of THREE columns: observed, expected, passed.
+#   passed = true    -> PASS
+#   passed = false   -> FAIL
+#   passed = NULL    -> FAIL   (no data to compare is not a pass)
+#   query can't run  -> ERROR  (blocks whatever the severity: the data was not tested)
+#
+# severity: error = fails the DAG run       warn = recorded and logged, the run continues
+#
+# Always available to a query:  %(symbol)s  %(day)s
+#   %(day_start)s %(day_end)s   the day as timestamptz, for gold       [start, end)
+#   %(lo_us)s     %(hi_us)s     the day in microseconds, for staging   [lo, hi)
+# `params:` adds a check's own thresholds. A literal percent sign must be written %%.
+#
+# Queries run in one READ ONLY transaction: every check sees the same data, and none can change it.
+# sum() is deliberately NOT wrapped in coalesce(..., 0): on an empty day 0 = 0 would pass, NULL fails.
+#
+# Not here yet: quarantine rate. There is no quarantine table until T080; it is added there.
+
+checks:
+  # ---- consistency: gold must reconcile to staging (model.md section 7) ----------------------
+  - name: volume_equals_staging_qty
+    severity: error
+    sql: |
+      WITH staging AS (
+          SELECT sum(qty) AS qty FROM raw.binance_agg_trades
+          WHERE symbol = %(symbol)s AND ts_us >= %(lo_us)s AND ts_us < %(hi_us)s
+      ), minutes AS (
+          SELECT sum(m.volume) AS qty
+          FROM gold.fact_market_minute m JOIN gold.dim_venue v USING (venue_key)
+          WHERE v.venue_code = 'binance' AND m.symbol = %(symbol)s
+            AND m.minute_utc >= %(day_start)s AND m.minute_utc < %(day_end)s
+      )
+      SELECT minutes.qty, staging.qty, minutes.qty = staging.qty FROM minutes, staging
+
+  - name: rows_equal_staging_rows
+    severity: error
+    sql: |
+      WITH staging AS (
+          SELECT count(*) AS n FROM raw.binance_agg_trades
+          WHERE symbol = %(symbol)s AND ts_us >= %(lo_us)s AND ts_us < %(hi_us)s
+      ), trades AS (
+          SELECT count(*) AS n
+          FROM gold.fact_trade f JOIN gold.dim_venue v USING (venue_key)
+          WHERE v.venue_code = 'binance' AND f.symbol = %(symbol)s
+            AND f.trade_time >= %(day_start)s AND f.trade_time < %(day_end)s
+      ), minutes AS (
+          SELECT sum(m.agg_trade_rows) AS n
+          FROM gold.fact_market_minute m JOIN gold.dim_venue v USING (venue_key)
+          WHERE v.venue_code = 'binance' AND m.symbol = %(symbol)s
+            AND m.minute_utc >= %(day_start)s AND m.minute_utc < %(day_end)s
+      )
+      SELECT format('fact_trade %%s, minutes %%s', trades.n, coalesce(minutes.n::text, 'none')),
+             format('%%s, more than 0', staging.n),
+             staging.n > 0 AND trades.n = staging.n AND minutes.n = staging.n
+      FROM staging, trades, minutes
+
+  - name: trade_count_equals_staging_fills
+    severity: error
+    sql: |
+      WITH staging AS (
+          SELECT sum(last_trade_id - first_trade_id + 1) AS fills FROM raw.binance_agg_trades
+          WHERE symbol = %(symbol)s AND ts_us >= %(lo_us)s AND ts_us < %(hi_us)s
+      ), minutes AS (
+          SELECT sum(m.trade_count) AS fills
+          FROM gold.fact_market_minute m JOIN gold.dim_venue v USING (venue_key)
+          WHERE v.venue_code = 'binance' AND m.symbol = %(symbol)s
+            AND m.minute_utc >= %(day_start)s AND m.minute_utc < %(day_end)s
+      )
+      SELECT minutes.fills, staging.fills, minutes.fills = staging.fills FROM minutes, staging
+
+  # ---- uniqueness ----------------------------------------------------------------------------
+  # The primary keys already prevent this. The check exists to notice if a key is ever dropped
+  # (for a bulk load, say) and not put back.
+  - name: no_duplicate_grain_keys
+    severity: error
+    sql: |
+      WITH d AS (
+          SELECT (SELECT count(*) - count(DISTINCT f.agg_trade_id)
+                  FROM gold.fact_trade f JOIN gold.dim_venue v USING (venue_key)
+                  WHERE v.venue_code = 'binance' AND f.symbol = %(symbol)s
+                    AND f.trade_time >= %(day_start)s AND f.trade_time < %(day_end)s)
+               + (SELECT count(*) - count(DISTINCT m.minute_utc)
+                  FROM gold.fact_market_minute m JOIN gold.dim_venue v USING (venue_key)
+                  WHERE v.venue_code = 'binance' AND m.symbol = %(symbol)s
+                    AND m.minute_utc >= %(day_start)s AND m.minute_utc < %(day_end)s) AS extra_rows
+      )
+      SELECT extra_rows, 0, extra_rows = 0 FROM d
+
+  # ---- completeness --------------------------------------------------------------------------
+  # Inside the day only. validate_staging has already checked the day's two edges.
+  - name: staging_ids_gapless
+    severity: error
+    sql: |
+      WITH s AS (
+          SELECT count(*) AS n, min(agg_trade_id) AS lo, max(agg_trade_id) AS hi
+          FROM raw.binance_agg_trades
+          WHERE symbol = %(symbol)s AND ts_us >= %(lo_us)s AND ts_us < %(hi_us)s
+      )
+      SELECT n, hi - lo + 1, n = hi - lo + 1 FROM s
+
+  # ---- validity ------------------------------------------------------------------------------
+  # A trade on -1 is kept, and the day can be rebuilt once the snapshot arrives: so warn, not error.
+  - name: unknown_instrument_pct
+    severity: warn
+    params: {max_pct: 0}
+    sql: |
+      WITH t AS (
+          SELECT round(100.0 * count(*) FILTER (WHERE f.instrument_key = -1) / nullif(count(*), 0), 4) AS pct
+          FROM gold.fact_trade f JOIN gold.dim_venue v USING (venue_key)
+          WHERE v.venue_code = 'binance' AND f.symbol = %(symbol)s
+            AND f.trade_time >= %(day_start)s AND f.trade_time < %(day_end)s
+      )
+      SELECT pct, format('at most %%s', %(max_pct)s::numeric), pct <= %(max_pct)s FROM t
+
+  # ---- volume: is the AMOUNT of trading plausible? -------------------------------------------
+  # Markets really do vary, so warn only. min_pct / max_pct are starting guesses: tune them.
+  # With too little history the check says so and passes, like the day edges in validate_staging.
+  - name: trades_vs_recent_days
+    severity: warn
+    params: {window_days: 7, min_days: 3, min_pct: 30, max_pct: 300}
+    sql: |
+      WITH p AS (
+          SELECT coalesce(max(output_rows) FILTER (WHERE day = %(day)s), 0) AS today,
+                 count(*)         FILTER (WHERE day < %(day)s) AS days,
+                 avg(output_rows) FILTER (WHERE day < %(day)s) AS mean
+          FROM meta.gold_partitions
+          WHERE table_name = 'fact_trade' AND symbol = %(symbol)s
+            AND day BETWEEN %(day)s::date - %(window_days)s::int AND %(day)s::date
+      )
+      SELECT CASE WHEN days < %(min_days)s THEN format('%%s trades (earlier days built: %%s, not checkable)', today, days)
+                  ELSE format('%%s trades = %%s%%%% of the %%s-day average', today, round(100 * today / mean), days) END,
+             format('%%s%%%% to %%s%%%%', %(min_pct)s::int, %(max_pct)s::int),
+             today > 0
+               AND (days < %(min_days)s OR 100 * today / mean BETWEEN %(min_pct)s AND %(max_pct)s)
+      FROM p
