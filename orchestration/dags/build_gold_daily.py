@@ -12,6 +12,8 @@ would give a zero-width interval in Airflow 3; interval_day() refuses that.)
     quality_gate      quality/checks.yml on the COMMITTED day; every verdict -> meta.check_results (T077)
                       It fails the run but does not unpublish the day: a publish step comes in T083.
 
+Every attempt of every task is recorded in meta.pipeline_runs (T078): SELECT * FROM meta.v_last_30_days;
+
 max_active_runs=1: SCD2 applies and day builds never race. Historical days:
     airflow backfill create --dag-id build_gold_daily --from-date 2024-12-02 --to-date 2024-12-31
 A manual trigger builds the last complete UTC day; pass {"symbol": "ETHBTC"} for another symbol.
@@ -23,7 +25,7 @@ from datetime import timedelta
 
 import pendulum
 from airflow.sdk import CronDataIntervalTimetable, Param, dag, get_current_context, task
-from warehouse_airflow import DEFAULT_ARGS, airflow_outcomes, interval_day, load_settings, run_symbol
+from warehouse_airflow import DEFAULT_ARGS, day_task
 
 from warehouse.bulk import ensure_day
 from warehouse.errors import PermanentError
@@ -55,48 +57,32 @@ def build_gold_daily():
         execution_timeout=timedelta(minutes=60),
     )
     def ensure_staging() -> str:
-        ctx = get_current_context()
-        with airflow_outcomes():
-            settings = load_settings()
-            return ensure_day(
-                settings.dsn.get_secret_value(),
-                run_symbol(ctx, settings),
-                interval_day(ctx),
-                settings.bulk_base_url,
-            )
+        with day_task(get_current_context()) as t:
+            return ensure_day(t.dsn, t.symbol, t.day, t.settings.bulk_base_url)
 
     @task
     def validate_staging() -> dict:
-        ctx = get_current_context()
-        with airflow_outcomes():
-            settings = load_settings()
-            day, symbol = interval_day(ctx), run_symbol(ctx, settings)
-            ev, results = validate_day(settings.dsn.get_secret_value(), symbol, day)
+        with day_task(get_current_context()) as t:
+            ev, results = validate_day(t.dsn, t.symbol, t.day)
+            t.run.rows(read=ev.rows)
             if any(r.status == FAIL for r in results):
-                raise PermanentError(
-                    "staging is not a complete day:\n" + format_summary(ctx["run_id"], results)
-                )
+                raise PermanentError("staging is not a complete day:\n" + format_summary(t.run_id, results))
             return {"rows": ev.rows, "min_id": ev.min_id, "max_id": ev.max_id}
 
     @task
     def apply_dim_snapshots() -> dict:
-        with airflow_outcomes():
-            results = run_scd2(load_settings().dsn.get_secret_value())
-            applied = [r for r in results if not r.skipped]
-            return {
-                "pages_applied": len(applied),
-                "new": sum(r.new for r in applied),
-                "changed": sum(r.changed for r in applied),
-            }
+        with day_task(get_current_context()) as t:
+            applied = [r for r in run_scd2(t.dsn) if not r.skipped]
+            new, changed = sum(r.new for r in applied), sum(r.changed for r in applied)
+            t.run.rows(read=sum(r.symbols for r in applied), wrote=new + changed)
+            return {"pages_applied": len(applied), "new": new, "changed": changed}
 
     @task(execution_timeout=timedelta(minutes=30))
     def build_gold_day() -> dict:
-        ctx = get_current_context()
-        with airflow_outcomes():
-            settings = load_settings()
-            day, symbol = interval_day(ctx), run_symbol(ctx, settings)
-            # run_id = Airflow's run id: meta.gold_partitions.run_id now points at the exact DAG run
-            (r,) = run_build_gold(settings.dsn.get_secret_value(), day, day, symbol, ctx["run_id"])
+        with day_task(get_current_context()) as t:
+            # run_id = Airflow's run id: meta.gold_partitions.run_id points at the exact DAG run
+            (r,) = run_build_gold(t.dsn, t.day, t.day, t.symbol, t.run_id)
+            t.run.rows(read=r.trades, wrote=r.trades + r.minutes)
             return {
                 "day": str(r.day),
                 "trades": r.trades,
@@ -106,15 +92,12 @@ def build_gold_daily():
 
     @task(execution_timeout=timedelta(minutes=15))
     def quality_gate() -> dict:
-        ctx = get_current_context()
-        with airflow_outcomes():
-            settings = load_settings()
-            day, symbol = interval_day(ctx), run_symbol(ctx, settings)
-            results = run_quality_gate(settings.dsn.get_secret_value(), symbol, day, ctx["run_id"])
+        with day_task(get_current_context()) as t:
+            results = run_quality_gate(t.dsn, t.symbol, t.day, t.run_id)
             if blocked := blocking(results):
                 # PermanentError -> AirflowFailException: re-running the same query on the same data
                 # gives the same answer. The verdicts are already committed.
-                raise PermanentError("quality gate blocked:\n" + format_summary(ctx["run_id"], blocked))
+                raise PermanentError("quality gate blocked:\n" + format_summary(t.run_id, blocked))
             return {
                 "passed": sum(r.status == PASS for r in results),
                 "warnings": [r.check for r in results if r.status != PASS],

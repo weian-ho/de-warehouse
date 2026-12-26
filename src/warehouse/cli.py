@@ -17,6 +17,7 @@ uv run warehouse quality-gate --day D [--symbol S]
 import argparse
 import logging
 import sys
+from contextlib import nullcontext
 from datetime import date
 from pathlib import Path
 
@@ -30,10 +31,24 @@ from warehouse.extract import run_exchange_info, run_extract
 from warehouse.gold import run_build_gold
 from warehouse.load import LoadResult, load_run
 from warehouse.log import new_run_id, setup_logging
+from warehouse.runs import Run, record_run
 from warehouse.scd2 import run_scd2
 from warehouse.validate import FAIL, blocking, format_summary, run_quality_gate, validate_run
 
 logger = logging.getLogger(__name__)
+
+# commands that change or judge warehouse data leave a row in meta.pipeline_runs (T078)
+RECORDED = {
+    "extract",
+    "exchangeinfo",
+    "ingest",
+    "load",
+    "backfill",
+    "load-instruments",
+    "build-gold",
+    "quality-gate",
+}
+ALL_SYMBOLS = {"exchangeinfo", "load-instruments"}
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -156,6 +171,117 @@ def show_agg_trades(settings: Settings, symbol: str, from_id: int | None, max_pa
                 break
 
 
+def recorder(settings: Settings, args: argparse.Namespace, run_id: str):
+    """record_run() for the commands in RECORDED, a do-nothing stand-in for the others."""
+    if args.command not in RECORDED:
+        return nullcontext(Run())
+    return record_run(
+        settings.dsn.get_secret_value(),
+        run_id=run_id,
+        task=args.command,
+        day=getattr(args, "day", None),  # a --start/--end range has no single day
+        symbol=None if args.command in ALL_SYMBOLS else args.symbol or settings.symbols[0],
+    )
+
+
+def dispatch(args: argparse.Namespace, settings: Settings, run_id: str, run: Run) -> int:
+    """Run one command and report its row counts to `run`. Returns the exit code."""
+    if args.command == "show-config":
+        print(settings.model_dump_json(indent=2))
+        print("dsn:", settings.dsn)  # prints ********** - proof the secret stays hidden
+    elif args.command == "bulk":
+        load_zip(
+            args.zip_path,
+            settings.dsn.get_secret_value(),
+            batch_id=args.batch_id,
+            target=args.table,
+            stage=args.stage,
+        )
+    elif args.command == "agg-trades":
+        show_agg_trades(settings, args.symbol or settings.symbols[0], args.from_id, args.max_pages)
+    elif args.command == "extract":
+        with BinanceClient(settings.base_url, settings.http, settings.page_limit) as client:
+            run_extract(
+                client,
+                settings.dsn.get_secret_value(),
+                args.symbol or settings.symbols[0],
+                run_id,
+                from_id=args.from_id,
+                max_pages=args.max_pages,
+                stop_at_id=args.stop_at_id,
+            )
+    elif args.command == "exchangeinfo":
+        with BinanceClient(settings.base_url, settings.http, settings.page_limit) as client:
+            run.rows(
+                wrote=run_exchange_info(client, settings.dsn.get_secret_value(), settings.symbols, run_id)
+            )
+    elif args.command == "ingest":
+        loaded = run_ingest(
+            settings,
+            args.symbol or settings.symbols[0],
+            run_id,
+            from_id=args.from_id,
+            max_pages=args.max_pages,
+            stop_at_id=args.stop_at_id,
+        )
+        run.rows(read=loaded.offered, wrote=loaded.inserted)
+    elif args.command == "load":
+        loaded = load_run(
+            settings.dsn.get_secret_value(),
+            args.run_id,
+            args.symbol or settings.symbols[0],
+            target=args.table,
+            advance_watermark=not args.no_watermark,
+        )
+        run.rows(read=loaded.offered, wrote=loaded.inserted)
+    elif args.command == "backfill":
+        days = run_backfill(
+            settings.dsn.get_secret_value(),
+            args.symbol or settings.symbols[0],
+            args.start,
+            args.end,
+            args.data_dir,
+        )
+        run.rows(read=sum(d.offered for d in days), wrote=sum(d.inserted for d in days))
+    elif args.command == "load-instruments":
+        applied = [r for r in run_scd2(settings.dsn.get_secret_value(), args.page_id) if not r.skipped]
+        run.rows(read=sum(r.symbols for r in applied), wrote=sum(r.new + r.changed for r in applied))
+
+    elif args.command == "build-gold":
+        if args.day is not None:
+            if args.end is not None:
+                raise PermanentError("--end goes with --start, not with --day")
+            start = end = args.day
+        elif args.end is None:
+            raise PermanentError("--start needs --end")
+        else:
+            start, end = args.start, args.end
+        built = run_build_gold(
+            settings.dsn.get_secret_value(), start, end, args.symbol or settings.symbols[0], run_id
+        )
+        trades = sum(r.trades for r in built)
+        run.rows(read=trades, wrote=trades + sum(r.minutes for r in built))
+
+    elif args.command == "quality-gate":
+        results = run_quality_gate(
+            settings.dsn.get_secret_value(), args.symbol or settings.symbols[0], args.day, run_id
+        )
+        print(format_summary(run_id, results))
+        if blocked := [r.check for r in blocking(results)]:
+            raise PermanentError(f"quality gate blocked by {', '.join(blocked)}")
+
+    elif args.command == "validate":
+        used_run, results = validate_run(
+            settings.dsn.get_secret_value(), args.symbol or settings.symbols[0], args.run_id
+        )
+        print(format_summary(used_run, results))
+        failed = [r.check for r in results if r.status == FAIL]
+        if failed:
+            logger.error("command=validate: failed checks %s", failed)
+            return 1
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
 
@@ -174,98 +300,15 @@ def main(argv: list[str] | None = None) -> int:
     logger.info("command=%s started", args.command)
 
     try:
-        if args.command == "show-config":
-            print(settings.model_dump_json(indent=2))
-            print("dsn:", settings.dsn)  # prints ********** - proof the secret stays hidden
-        elif args.command == "bulk":
-            load_zip(
-                args.zip_path,
-                settings.dsn.get_secret_value(),
-                batch_id=args.batch_id,
-                target=args.table,
-                stage=args.stage,
-            )
-        elif args.command == "agg-trades":
-            show_agg_trades(settings, args.symbol or settings.symbols[0], args.from_id, args.max_pages)
-        elif args.command == "extract":
-            with BinanceClient(settings.base_url, settings.http, settings.page_limit) as client:
-                run_extract(
-                    client,
-                    settings.dsn.get_secret_value(),
-                    args.symbol or settings.symbols[0],
-                    run_id,
-                    from_id=args.from_id,
-                    max_pages=args.max_pages,
-                    stop_at_id=args.stop_at_id,
-                )
-        elif args.command == "exchangeinfo":
-            with BinanceClient(settings.base_url, settings.http, settings.page_limit) as client:
-                run_exchange_info(client, settings.dsn.get_secret_value(), settings.symbols, run_id)
-        elif args.command == "ingest":
-            run_ingest(
-                settings,
-                args.symbol or settings.symbols[0],
-                run_id,
-                from_id=args.from_id,
-                max_pages=args.max_pages,
-                stop_at_id=args.stop_at_id,
-            )
-        elif args.command == "load":
-            load_run(
-                settings.dsn.get_secret_value(),
-                args.run_id,
-                args.symbol or settings.symbols[0],
-                target=args.table,
-                advance_watermark=not args.no_watermark,
-            )
-        elif args.command == "backfill":
-            run_backfill(
-                settings.dsn.get_secret_value(),
-                args.symbol or settings.symbols[0],
-                args.start,
-                args.end,
-                args.data_dir,
-            )
-        elif args.command == "load-instruments":
-            run_scd2(settings.dsn.get_secret_value(), args.page_id)
-
-        elif args.command == "build-gold":
-            if args.day is not None:
-                if args.end is not None:
-                    raise PermanentError("--end goes with --start, not with --day")
-                start = end = args.day
-            elif args.end is None:
-                raise PermanentError("--start needs --end")
-            else:
-                start, end = args.start, args.end
-            run_build_gold(
-                settings.dsn.get_secret_value(), start, end, args.symbol or settings.symbols[0], run_id
-            )
-
-        elif args.command == "quality-gate":
-            results = run_quality_gate(
-                settings.dsn.get_secret_value(), args.symbol or settings.symbols[0], args.day, run_id
-            )
-            print(format_summary(run_id, results))
-            if blocked := [r.check for r in blocking(results)]:
-                logger.error("command=quality-gate: blocked by %s", blocked)
-                return 1
-
-        elif args.command == "validate":
-            used_run, results = validate_run(
-                settings.dsn.get_secret_value(), args.symbol or settings.symbols[0], args.run_id
-            )
-            print(format_summary(used_run, results))
-            failed = [r.check for r in results if r.status == FAIL]
-            if failed:
-                logger.error("command=validate: failed checks %s", failed)
-                return 1
+        with recorder(settings, args, run_id) as run:
+            code = dispatch(args, settings, run_id, run)
     except WarehouseError as exc:
         logger.error("command=%s failed: %s", args.command, exc)
         return 1
 
-    logger.info("command=%s finished", args.command)
-    return 0
+    if code == 0:
+        logger.info("command=%s finished", args.command)
+    return code
 
 
 if __name__ == "__main__":
