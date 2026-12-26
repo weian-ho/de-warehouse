@@ -265,7 +265,7 @@ def built(gate_dsn):
     """Four clean, built days, D last. Each test then breaks something on D."""
     with psycopg.connect(gate_dsn, autocommit=True) as conn:
         conn.execute("TRUNCATE raw.binance_agg_trades, meta.gold_partitions, meta.check_results")
-        conn.execute("TRUNCATE gold.fact_trade, gold.fact_market_minute")
+        conn.execute("TRUNCATE gold.fact_trade, gold.fact_market_minute, quarantine.trade_rejects")
         conn.execute(
             """INSERT INTO raw.binance_agg_trades (symbol, agg_trade_id, price, qty, first_trade_id,
                    last_trade_id, ts_us, is_buyer_maker, is_best_match, source)
@@ -366,9 +366,43 @@ def test_duplicate_rows_are_seen_once_the_primary_key_is_gone(gate_dsn, built):
         )
 
 
+def test_impossible_trades_stay_out_of_gold_are_accounted_for_and_block(gate_dsn, built):
+    """T080. Three bad rows in staging, one of them bad in both ways."""
+    good = built.execute("SELECT * FROM raw.binance_agg_trades WHERE agg_trade_id = %s", (MID,)).fetchone()
+    for offset, change in enumerate(("price = -5", "qty = 0", "price = 0, qty = 0")):
+        built.execute(f"UPDATE raw.binance_agg_trades SET {change} WHERE agg_trade_id = {MID + offset}")
+    (result,) = run_build_gold(gate_dsn, D, D, "BTCUSDT", "bad")
+
+    assert (result.trades, result.rejects) == (PER_DAY - 3, 3)
+    assert built.execute("SELECT min(price) > 0 AND min(qty) > 0 FROM gold.fact_trade").fetchone() == (True,)
+    rejects = built.execute(
+        "SELECT agg_trade_id, reason_code, run_id FROM quarantine.trade_rejects ORDER BY 1"
+    ).fetchall()
+    assert rejects == [
+        (MID, "NON_POSITIVE_PRICE", "bad"),
+        (MID + 1, "NON_POSITIVE_QTY", "bad"),
+        (MID + 2, "NON_POSITIVE_PRICE", "bad"),
+    ]
+    results = gate(gate_dsn)  # the books still balance: only the reject itself is reported
+    assert [r.check for r in blocking(results)] == ["quarantined_trades"] and not_passed(results) == {
+        "quarantined_trades"
+    }
+
+    # repaired at the source and rebuilt: nothing left over
+    built.execute(
+        "UPDATE raw.binance_agg_trades SET price = %s, qty = %s WHERE agg_trade_id BETWEEN %s AND %s",
+        (good[2], good[3], MID, MID + 2),
+    )
+    run_build_gold(gate_dsn, D, D, "BTCUSDT", "repaired")
+    assert built.execute("SELECT count(*) FROM quarantine.trade_rejects").fetchone() == (0,)
+    assert not_passed(gate(gate_dsn)) == set()
+
+
 def test_every_shipped_check_has_a_break_that_trips_it():
     """Add a check to checks.yml without proving it can fail, and this test fails."""
-    proven = {"no_duplicate_grain_keys"}.union(*(expected for _, expected, _ in BREAKS.values()))
+    proven = {"no_duplicate_grain_keys", "quarantined_trades"}.union(
+        *(expected for _, expected, _ in BREAKS.values())
+    )
     assert {s.name for s in load_checks()} == proven
 
 

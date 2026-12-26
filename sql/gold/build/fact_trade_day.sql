@@ -11,6 +11,22 @@
 -- Runs inside build-gold's transaction together with fact_market_minute_day.sql and the
 -- publication checks. Nothing here commits.
 
+-- 0. Set aside the day's impossible trades (T080). This is the ONLY place that decides what is one;
+--    step 2 just leaves out whatever is in the table. A row bad in both ways gets the first reason.
+DELETE FROM quarantine.trade_rejects
+WHERE symbol = %(symbol)s AND ts_us >= %(lo_us)s AND ts_us < %(hi_us)s;
+
+INSERT INTO quarantine.trade_rejects
+       (symbol, agg_trade_id, price, qty, first_trade_id, last_trade_id, ts_us,
+        is_buyer_maker, is_best_match, source, bronze_page_id, reason_code, run_id)
+SELECT symbol, agg_trade_id, price, qty, first_trade_id, last_trade_id, ts_us,
+       is_buyer_maker, is_best_match, source, bronze_page_id,
+       CASE WHEN price <= 0 THEN 'NON_POSITIVE_PRICE' ELSE 'NON_POSITIVE_QTY' END,
+       %(run_id)s
+FROM raw.binance_agg_trades
+WHERE symbol = %(symbol)s AND ts_us >= %(lo_us)s AND ts_us < %(hi_us)s
+  AND (price <= 0 OR qty <= 0);
+
 -- 1. Remove the day's previous result. Scope = the whole day, not "the keys we are about to
 --    insert": a row that should no longer exist is removed too (replace the window).
 DELETE FROM gold.fact_trade f
@@ -21,7 +37,7 @@ WHERE v.venue_code = 'binance'
   AND f.trade_time >= %(day_start)s
   AND f.trade_time <  %(day_end)s;
 
--- 2. Rebuild it from ALL of the day's staged trades.
+-- 2. Rebuild it from ALL of the day's staged trades, except those set aside in step 0.
 --    The filter is on the stored column ts_us (sargable: index on (symbol, ts_us) can be used),
 --    never on an expression of it.
 INSERT INTO gold.fact_trade
@@ -45,5 +61,7 @@ LEFT JOIN gold.dim_instrument d                -- as-of join (Q12), half-open [v
       AND t.trade_time <  d.valid_to
 WHERE r.symbol = %(symbol)s
   AND r.ts_us >= %(lo_us)s
-  AND r.ts_us <  %(hi_us)s;
+  AND r.ts_us <  %(hi_us)s
+  AND NOT EXISTS (SELECT 1 FROM quarantine.trade_rejects q
+                  WHERE q.symbol = r.symbol AND q.agg_trade_id = r.agg_trade_id);
 -- quote_qty, fill_count and date_key are generated columns: the table computes them (T052).

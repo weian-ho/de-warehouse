@@ -8,8 +8,9 @@ One transaction:
   0. lock         one build per (symbol, day) at a time
   1. input gate   staging must hold the day, with no hole in its trade ids
   2. fact_trade           delete the day, rebuild it from staging   (sql/gold/build/fact_trade_day.sql)
+                          impossible trades go to quarantine.trade_rejects instead (T080)
   3. fact_market_minute   delete the day, rebuild it from (2)       (sql/gold/build/fact_market_minute_day.sql)
-  4. audit        gold must equal staging, to the last digit (else: rollback, nothing published)
+  4. audit        gold + rejects must equal staging, to the last digit (else: rollback, nothing published)
   5. record       meta.gold_partitions: what this build used and produced
   COMMIT = publish. Until then every reader keeps seeing the previous version of the day.
 
@@ -67,6 +68,13 @@ FROM gold.fact_market_minute m JOIN gold.dim_venue v ON v.venue_code = 'binance'
 WHERE m.symbol = %(symbol)s AND m.minute_utc >= %(day_start)s AND m.minute_utc < %(day_end)s
 """
 
+REJECTS_SQL = """
+SELECT count(*), coalesce(sum(qty), 0), coalesce(sum(price * qty), 0),
+       coalesce(sum(last_trade_id - first_trade_id + 1), 0)
+FROM quarantine.trade_rejects
+WHERE symbol = %(symbol)s AND ts_us >= %(lo_us)s AND ts_us < %(hi_us)s
+"""
+
 SNAPSHOT_SQL = "SELECT last_page_id FROM meta.snapshot_state WHERE source = 'binance_exchangeinfo'"
 
 # A state table (one row = the latest build of a partition), so here DO UPDATE is the right
@@ -93,6 +101,7 @@ class BuildResult:
     minutes: int
     qty: Decimal
     unknown_instrument_trades: int
+    rejects: int = 0
 
 
 def day_window(day: date) -> dict:
@@ -144,20 +153,28 @@ def build_day(conn: psycopg.Connection, day: date, symbol: str, run_id: str) -> 
         t_rows, t_qty, t_quote, t_fills, t_unknown = cur.fetchone()
         cur.execute(GOLD_MINUTE_SQL, params)
         m_count, m_rows, m_qty, m_quote, m_fills, m_unknown = cur.fetchone()
+        cur.execute(REJECTS_SQL, params)
+        rejects = cur.fetchone()
         staging = (s_rows, s_qty, s_quote, s_fills)
+        # what gold must hold: everything in staging that was not set aside
+        accepted = tuple(s - r for s, r in zip(staging, rejects, strict=True))
         failed = [
             name
             for name, got in (
                 ("fact_trade", (t_rows, t_qty, t_quote, t_fills)),
                 ("fact_market_minute", (m_rows, m_qty, m_quote, m_fills)),
             )
-            if got != staging
+            if got != accepted
         ]
         if failed:
             raise PermanentError(
                 f"{symbol} {day}: audit FAILED for {', '.join(failed)} - day not published. "
-                f"staging rows/qty/quote/fills = {staging}, fact_trade = {(t_rows, t_qty, t_quote, t_fills)}, "
+                f"staging rows/qty/quote/fills = {staging}, rejects = {rejects}, fact_trade = {(t_rows, t_qty, t_quote, t_fills)}, "
                 f"fact_market_minute = {(m_rows, m_qty, m_quote, m_fills)}"
+            )
+        if rejects[0]:
+            logger.warning(
+                "%s %s: %s trade(s) kept out of gold, see quarantine.trade_rejects", symbol, day, rejects[0]
             )
         # A trade with no instrument version yet is not lost - it is kept on -1 and the day can be
         # rebuilt once the snapshot arrives. So: warn and record, don't block.
@@ -182,7 +199,7 @@ def build_day(conn: psycopg.Connection, day: date, symbol: str, run_id: str) -> 
                 {**common, "table_name": table_name, "output_rows": output_rows, "unknown_rows": unknown},
             )
 
-    return BuildResult(day, symbol, t_rows, m_count, t_qty, t_unknown)
+    return BuildResult(day, symbol, t_rows, m_count, t_qty, t_unknown, rejects[0])
 
 
 # Pre-flight for a range: which days have NO staging trades at all? Each day's test is a ts_us
@@ -233,7 +250,7 @@ def run_build_gold(dsn: str, start: date, end: date, symbol: str, run_id: str) -
                     "%s %s: %s trades in -> %s trades + %s minutes out, %s on unknown instrument (%.1fs)",
                     symbol,
                     day,
-                    r.trades,  # = staging rows read: the audit guarantees they are equal
+                    r.trades + r.rejects,  # = staging rows read: the audit guarantees it
                     r.trades,
                     r.minutes,
                     r.unknown_instrument_trades,
