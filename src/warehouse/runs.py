@@ -1,4 +1,6 @@
-"""T078: write one row in meta.pipeline_runs per task attempt.
+"""What happened to a run: record it (T078, record_run) and tell a person (T079, send_alert).
+
+T078: write one row in meta.pipeline_runs per task attempt.
 
     with record_run(dsn, run_id=run_id, task="build_gold_day", day=day, symbol=symbol) as run:
         r = build(...)
@@ -12,17 +14,27 @@ Two short transactions of its own, before and after the work:
 - The row exists BEFORE the work starts. A process that is killed cannot write "I failed", but it has
   already written "I started" - a row left on 'running' is the evidence.
 
+T079: post a message to a Slack or Discord incoming webhook. Two rules:
+
+- It never raises. An alert about a failure must not cause another one.
+- It never logs the URL, which is the secret. `requests` puts the URL into its exception messages, so
+  only the exception's TYPE is logged.
+
 Like the rest of the package this knows nothing about Airflow; the DAGs' adapter passes the ids in.
 """
 
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterator
+import time
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import date
+from urllib.parse import urlsplit
 
 import psycopg
+import requests
 
 from warehouse.errors import Banned, PermanentError, TransientError
 
@@ -112,3 +124,87 @@ def record_run(
         _finish(dsn, row_id, run, failure_status(exc, attempt, max_attempts), error)
         raise
     _finish(dsn, row_id, run, "skipped" if run.skip_reason else "success", run.skip_reason)
+
+
+# ---- T079: alerts --------------------------------------------------------------------------------
+PROBLEMS_SQL = """
+SELECT task, attempt, status, error, day, symbol
+FROM (SELECT DISTINCT ON (task) * FROM meta.pipeline_runs
+      WHERE dag_id = %s AND run_id = %s ORDER BY task, id DESC) AS last_attempts
+WHERE status NOT IN ('success', 'skipped')
+ORDER BY id
+"""
+
+
+@dataclass(frozen=True)
+class Problem:
+    task: str
+    attempt: int
+    status: str
+    error: str | None
+    day: date | None
+    symbol: str | None
+
+    def __str__(self) -> str:
+        if self.status == "running":  # started, never finished: nobody was left to write the end
+            why = "died without reporting an error (killed, out of memory, or container stopped)"
+        else:
+            why = self.error or self.status
+        return f"{self.task}, attempt {self.attempt}: {why}"
+
+
+def run_problems(dsn: str, dag_id: str, run_id: str) -> list[Problem]:
+    """The tasks of a FINISHED run whose last recorded attempt did not succeed."""
+    try:
+        with psycopg.connect(dsn, connect_timeout=5) as conn:
+            return [Problem(*row) for row in conn.execute(PROBLEMS_SQL, (dag_id, run_id))]
+    except psycopg.Error as exc:
+        raise TransientError(f"cannot read meta.pipeline_runs: {str(exc).splitlines()[0]}") from exc
+
+
+MAX_ALERT_CHARS = 1900  # Discord refuses messages over 2000
+# At worst 3 x 8 s + 2 x 5 s: Airflow kills a DAG processor callback after 50 s by default.
+ALERT_TIMEOUT = (3.05, 5)  # (connect, read) seconds
+ALERT_ATTEMPTS = 3
+MAX_ALERT_WAIT = 5.0  # seconds between attempts, whatever Retry-After asks for
+
+
+def alert_payload(url: str, text: str) -> dict:
+    """The JSON body for the service behind `url`: Discord wants `content`, Slack wants `text`."""
+    if len(text) > MAX_ALERT_CHARS:
+        text = text[: MAX_ALERT_CHARS - 4] + " ..."
+    if (urlsplit(url).hostname or "").endswith(("discord.com", "discordapp.com")):
+        # an error message that happens to contain @everyone must not ping everyone
+        return {"content": text, "allowed_mentions": {"parse": []}}
+    # in Slack & < > are control characters (links, <!channel>)
+    return {"text": text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")}
+
+
+def send_alert(url: str | None, text: str, sleep: Callable[[float], None] = time.sleep) -> bool:
+    """Post `text` to the webhook. Returns whether it was accepted; logs why not; never raises."""
+    if not url:
+        logger.error("alert NOT sent, ALERT_WEBHOOK_URL is not set: %s", text)
+        return False
+    problem = "?"
+    for attempt in range(1, ALERT_ATTEMPTS + 1):
+        wait = float(2**attempt)
+        try:
+            resp = requests.post(
+                url, json=alert_payload(url, text), timeout=ALERT_TIMEOUT, allow_redirects=False
+            )
+        except requests.RequestException as exc:
+            problem = type(exc).__name__  # NOT str(exc): it contains the URL
+            if isinstance(exc, ValueError):  # not a usable URL: trying again cannot help
+                break
+        else:
+            if resp.ok and not resp.is_redirect:
+                return True
+            problem = f"HTTP {resp.status_code}"
+            if resp.status_code != 429 and resp.status_code < 500:
+                break  # e.g. 404: the webhook was deleted
+            retry_after = resp.headers.get("Retry-After", "")
+            wait = float(retry_after) if retry_after.replace(".", "", 1).isdigit() else wait
+        if attempt < ALERT_ATTEMPTS:
+            sleep(min(wait, MAX_ALERT_WAIT))
+    logger.error("alert NOT sent (%s): %s", problem, text)
+    return False

@@ -83,5 +83,14 @@ class Settings(BaseSettings):
         )
 
 
+class AlertSettings(BaseSettings):
+    """T079: where alerts go. Separate from Settings on purpose: an alert must still go out when the
+    database settings are what's broken, and from the DAG processor, which has no database settings."""
+
+    model_config = SettingsConfigDict(env_file=REPO_ROOT / ".env", env_file_encoding="utf-8", extra="ignore")
+
+    alert_webhook_url: SecretStr | None = None  # a secret: whoever has the URL can post to the channel
+
+
 def get_settings() -> Settings:
     return Settings()
