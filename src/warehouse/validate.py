@@ -14,11 +14,13 @@ trade id it landed in bronze.
 
 import logging
 from collections.abc import Iterable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import date
+from pathlib import Path
 from typing import Any
 
 import psycopg
+import yaml
 
 from warehouse.client import AGG_TRADES_PATH
 from warehouse.errors import PermanentError, TransientError
@@ -28,6 +30,9 @@ from warehouse.gold import day_window
 logger = logging.getLogger(__name__)
 
 PASS, FAIL = "PASS", "FAIL"
+ERROR = "ERROR"  # T077: the check could not run, so the data was not tested
+SEVERITY_ERROR, SEVERITY_WARN = "error", "warn"
+CHECKS_FILE = Path(__file__).resolve().parents[2] / "quality" / "checks.yml"
 
 # aggTrades key -> the Python type json/jsonb gives us for it
 EXPECTED_TYPES: dict[str, type] = {
@@ -46,9 +51,10 @@ EXPECTED_TYPES: dict[str, type] = {
 class CheckResult:
     check: str  # "freshness" | "volume" | "schema"
     target: str  # "BTCUSDT/aggTrades"
-    status: str  # "PASS" | "FAIL"
+    status: str  # "PASS" | "FAIL" | "ERROR" (ERROR: quality gate only)
     observed: str
     expected: str
+    severity: str = SEVERITY_ERROR  # "error" | "warn" (T077); the A1 checks are all errors
 
 
 # ---- decide: pure functions, no database --------------------------------------------------
@@ -364,7 +370,16 @@ def validate_day(dsn: str, symbol: str, day: date) -> tuple[DayEvidence, list[Ch
 def format_summary(run_id: str, results: list[CheckResult]) -> str:
     """Plain-text table, one row per check."""
     header = ("check", "status", "observed", "expected")
-    rows = [(r.check, r.status, r.observed, r.expected) for r in results]
+    # a failed `warn` check is marked, so the reader sees at once that it did not block (T077)
+    rows = [
+        (
+            r.check,
+            f"{r.status} (warn)" if r.status == FAIL and r.severity == SEVERITY_WARN else r.status,
+            r.observed,
+            r.expected,
+        )
+        for r in results
+    ]
     widths = [max(len(str(x)) for x in col) for col in zip(header, *rows, strict=True)]
 
     def line(cells) -> str:
@@ -379,3 +394,144 @@ def format_summary(run_id: str, results: list[CheckResult]) -> str:
             *(line(r) for r in rows),
         ]
     )
+
+
+# ---- quality gate (T077): the checks in quality/checks.yml, for one built day ------------------
+#
+#   load_checks()      file -> CheckSpec list          a bad file stops the gate before any query
+#   gather_check()     one query -> one row            database
+#   decide_check()     row -> CheckResult              pure
+#   record_checks()    every verdict -> meta.check_results, COMMITTED before the gate may raise
+#   blocking()         which verdicts fail the run     pure
+#
+# The rule throughout is fail-closed: NULL, a wrong-shaped answer, a query that can't run and an
+# empty check file are never a pass.
+@dataclass(frozen=True)
+class CheckSpec:
+    name: str
+    severity: str
+    sql: str
+    params: dict[str, Any] = field(default_factory=dict)
+
+
+def load_checks(path: Path = CHECKS_FILE) -> list[CheckSpec]:
+    """Read and validate the check file. Any mistake in it is a PermanentError naming the check."""
+    try:
+        doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as exc:
+        raise PermanentError(f"cannot read {path}: {exc}") from exc
+    entries = doc.get("checks") if isinstance(doc, dict) else None
+    if not isinstance(entries, list) or not entries:
+        raise PermanentError(f"{path}: no checks defined - an empty gate would pass everything")
+    built_in = {"symbol", "day", *day_window(date(2024, 1, 1))}
+    specs: list[CheckSpec] = []
+    for n, entry in enumerate(entries, start=1):
+        if not isinstance(entry, dict):
+            raise PermanentError(f"{path}: check #{n} is not a mapping")
+        where = f"{path}: check #{n} ({entry.get('name', 'unnamed')})"
+        if unknown := entry.keys() - {"name", "severity", "sql", "params"}:
+            raise PermanentError(f"{where}: unknown key(s) {sorted(unknown)}")
+        for key in ("name", "severity", "sql"):
+            if not isinstance(entry.get(key), str) or not entry[key].strip():
+                raise PermanentError(f"{where}: '{key}' is missing or empty")
+        if entry["severity"] not in (SEVERITY_ERROR, SEVERITY_WARN):
+            raise PermanentError(f"{where}: severity {entry['severity']!r} is not 'error' or 'warn'")
+        if entry["name"] in {s.name for s in specs}:
+            raise PermanentError(f"{where}: duplicate name")
+        params = entry.get("params") or {}
+        if not isinstance(params, dict) or params.keys() & built_in:
+            raise PermanentError(
+                f"{where}: params must be a mapping that does not redefine {sorted(built_in)}"
+            )
+        specs.append(CheckSpec(entry["name"], entry["severity"], entry["sql"], params))
+    return specs
+
+
+def decide_check(spec: CheckSpec, target: str, rows: list[tuple]) -> CheckResult:
+    """Turn a query's answer into a verdict. Only a real boolean true is a PASS."""
+    if len(rows) != 1 or len(rows[0]) != 3:
+        shape = f"{len(rows)} row(s)" + (f" of {len(rows[0])} column(s)" if rows else "")
+        return CheckResult(
+            spec.name, target, ERROR, shape, "1 row of 3: observed, expected, passed", spec.severity
+        )
+    observed, expected, passed = rows[0]
+    if passed is not None and not isinstance(passed, bool):
+        return CheckResult(
+            spec.name, target, ERROR, f"passed = {passed!r}", "passed: true, false or NULL", spec.severity
+        )
+    status = PASS if passed is True else FAIL
+
+    def text(value: Any) -> str:
+        return "NULL" if value is None else str(value)
+
+    return CheckResult(spec.name, target, status, text(observed), text(expected), spec.severity)
+
+
+def blocking(results: Iterable[CheckResult]) -> list[CheckResult]:
+    """The verdicts that must fail the run: a failed `error` check, or ANY check that couldn't run."""
+    return [r for r in results if r.status == ERROR or (r.status != PASS and r.severity == SEVERITY_ERROR)]
+
+
+def gather_check(conn: psycopg.Connection, spec: CheckSpec, target: str, params: dict) -> CheckResult:
+    """Run one check in its own savepoint, so a broken query can't take the other checks with it."""
+    try:
+        with conn.transaction():
+            rows = conn.execute(spec.sql, {**params, **spec.params}).fetchall()
+    except psycopg.OperationalError:
+        raise  # the database went away: that is about the connection, not this check - retry the gate
+    except psycopg.Error as exc:
+        first_line = str(exc).splitlines()[0]
+        return CheckResult(spec.name, target, ERROR, first_line, "a query that runs", spec.severity)
+    return decide_check(spec, target, rows)
+
+
+RECORD_CHECK_SQL = """
+INSERT INTO meta.check_results (run_id, day, symbol, check_name, severity, status, observed, expected)
+VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+"""
+
+
+def run_quality_gate(
+    dsn: str, symbol: str, day: date, run_id: str, checks_file: Path = CHECKS_FILE
+) -> list[CheckResult]:
+    """Run every check for (symbol, day), record every verdict, return them. The caller decides whether
+    to fail, with blocking(). All checks run even after one fails: a repair needs the whole picture."""
+    specs = load_checks(checks_file)
+    params = {"symbol": symbol, "day": day, **day_window(day)}
+    target = f"{symbol}/{day}"
+    try:
+        with psycopg.connect(dsn) as conn:
+            # one snapshot for all checks, and SQL that lives in a config file cannot write
+            conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
+            conn.read_only = True
+            with conn.transaction():
+                results = [gather_check(conn, spec, target, params) for spec in specs]
+        with psycopg.connect(dsn) as conn, conn.cursor() as cur:  # commits on leaving the block
+            cur.executemany(
+                RECORD_CHECK_SQL,
+                [
+                    (run_id, day, symbol, r.check, r.severity, r.status, r.observed, r.expected)
+                    for r in results
+                ],
+            )
+    except psycopg.Error as exc:
+        first_line = str(exc).splitlines()[0]
+        if isinstance(exc, psycopg.OperationalError):
+            raise TransientError(f"database unavailable: {first_line}") from exc
+        raise PermanentError(f"cannot record check results: {first_line} - run: make up") from exc
+    for r in results:
+        if r.status == PASS:
+            logger.info("%s %s PASS: %s", target, r.check, r.observed)
+        else:
+            level = logging.ERROR if blocking([r]) else logging.WARNING
+            logger.log(
+                level,
+                "%s %s %s [%s]: observed %s, expected %s",
+                target,
+                r.check,
+                r.status,
+                r.severity,
+                r.observed,
+                r.expected,
+            )
+    return results

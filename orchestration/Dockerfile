@@ -11,6 +11,7 @@ COPY --chown=airflow:root pyproject.toml README.md /opt/warehouse/
 COPY --chown=airflow:root src/ /opt/warehouse/src/
 COPY --chown=airflow:root sql/ /opt/warehouse/sql/
 COPY --chown=airflow:root config.yaml /opt/warehouse/config.yaml
+COPY --chown=airflow:root quality/ /opt/warehouse/quality/
 
 # apache-airflow is pinned in the same command so pip cannot up- or downgrade
 # Airflow while resolving the warehouse package's dependencies.

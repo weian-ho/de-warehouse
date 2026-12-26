@@ -1,14 +1,39 @@
-"""T073: day completeness checks and the daily-file download. No database, no network, no Airflow."""
+"""Is one UTC day right? T073: day completeness checks and the daily-file download. T077: the quality gate.
+
+No network, no Airflow. The last section runs quality/checks.yml on a real, throwaway Postgres
+database and is SKIPPED (not failed) if Postgres can't be reached.
+"""
 
 import hashlib
-from datetime import UTC, date, datetime
+import json
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
 
+import psycopg
 import pytest
 import responses
+from psycopg.conninfo import make_conninfo
 
 from warehouse.bulk import bulk_url, download_day, missing_file_error
+from warehouse.config import get_settings
 from warehouse.errors import PermanentError, TransientError
-from warehouse.validate import FAIL, PASS, DayEvidence, check_day, day_proven_by_staging
+from warehouse.extract import EXCHANGE_INFO_PATH
+from warehouse.gold import day_window, run_build_gold
+from warehouse.scd2 import run_scd2
+from warehouse.validate import (
+    ERROR,
+    FAIL,
+    PASS,
+    CheckResult,
+    CheckSpec,
+    DayEvidence,
+    blocking,
+    check_day,
+    day_proven_by_staging,
+    decide_check,
+    load_checks,
+    run_quality_gate,
+)
 
 D = date(2024, 12, 10)
 
@@ -125,3 +150,255 @@ def test_already_downloaded_file_is_reused_without_network(tmp_path):
     (tmp_path / "BTCUSDT-aggTrades-2024-12-10.zip").write_bytes(ZIP)
     path = download_day(BASE, "BTCUSDT", D, tmp_path, now=RECENT)  # no responses registered: any call fails
     assert path.read_bytes() == ZIP
+
+
+# ==== T077: the quality gate =====================================================================
+# ---- decide_check and blocking: pure ------------------------------------------------------------
+@pytest.mark.parametrize(
+    "rows, status",
+    [
+        ([(5, 5, True)], PASS),
+        ([(4, 5, False)], FAIL),
+        ([(None, None, None)], FAIL),  # NULL = NULL is NULL: nothing to compare is not a pass
+        ([], ERROR),
+        ([(5, 5, True), (6, 6, True)], ERROR),
+        ([(5, True)], ERROR),
+        ([(5, 5, "yes")], ERROR),  # truthy is not true
+    ],
+)
+def test_only_a_real_true_passes(rows, status):
+    assert decide_check(CheckSpec("c", "error", "-"), "BTCUSDT/2024-12-10", rows).status == status
+
+
+@pytest.mark.parametrize(
+    "status, severity, blocks",
+    [
+        (PASS, "error", False),
+        (FAIL, "error", True),
+        (FAIL, "warn", False),
+        (ERROR, "warn", True),  # it could not run: the data was not tested
+    ],
+)
+def test_what_blocks(status, severity, blocks):
+    assert bool(blocking([CheckResult("c", "t", status, "o", "e", severity)])) is blocks
+
+
+# ---- load_checks: a mistake in the file stops the gate ----------------------------------------------
+OK_CHECK = "{name: a, severity: error, sql: SELECT 1}"
+
+
+@pytest.mark.parametrize(
+    "text, message",
+    [
+        ("", "no checks defined"),
+        ("checks: []", "no checks defined"),
+        ("checks: [{name: a, severity: eror, sql: SELECT 1}]", "'eror' is not"),
+        ("checks: [{name: a, severity: error}]", "'sql' is missing"),
+        ("checks: [{name: a, severity: error, sql: SELECT 1, treshold: 5}]", "treshold"),
+        ("checks: [{name: a, severity: error, sql: SELECT 1, params: {day: 5}}]", "redefine"),
+        (f"checks: [{OK_CHECK}, {OK_CHECK}]", "duplicate name"),
+        ("checks: [", "cannot read"),
+    ],
+)
+def test_bad_check_file_is_refused(tmp_path, text, message):
+    path = tmp_path / "checks.yml"
+    path.write_text(text, encoding="utf-8")
+    with pytest.raises(PermanentError, match=message):
+        load_checks(path)
+
+
+# ---- the shipped checks on a real database: every check must be able to FAIL ---------------------------
+ROOT = Path(__file__).resolve().parents[1]
+GATE_DB = "warehouse_gate_test"  # its own database: never the real one, never another test module's
+PER_DAY = 200
+FIRST_DAY = D - timedelta(days=3)  # 3 earlier days: enough history for trades_vs_recent_days
+
+
+@pytest.fixture(scope="module")
+def gate_dsn():
+    assert GATE_DB.endswith("_test")  # safety: this fixture DROPs the database it names
+    try:
+        base = get_settings().dsn.get_secret_value()
+    except Exception as exc:  # no .env, e.g. in CI
+        pytest.skip(f"no database settings ({type(exc).__name__}) - copy .env.example to .env")
+    admin = make_conninfo(base, dbname="postgres")
+    try:
+        with psycopg.connect(admin, autocommit=True, connect_timeout=3) as conn:
+            conn.execute(f"DROP DATABASE IF EXISTS {GATE_DB} WITH (FORCE)")
+            conn.execute(f"CREATE DATABASE {GATE_DB}")
+    except psycopg.OperationalError as exc:
+        pytest.skip(f"Postgres not reachable ({str(exc).splitlines()[0]}) - is Docker up? run: make up")
+    dsn = make_conninfo(base, dbname=GATE_DB)
+    snapshot = {
+        "symbols": [
+            {
+                "symbol": "BTCUSDT",
+                "status": "TRADING",
+                "baseAsset": "BTC",
+                "quoteAsset": "USDT",
+                "filters": [
+                    {"filterType": "PRICE_FILTER", "tickSize": "0.01"},
+                    {"filterType": "LOT_SIZE", "stepSize": "0.00001"},
+                    {"filterType": "NOTIONAL", "minNotional": "5"},
+                ],
+            }
+        ]
+    }
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute("SET client_min_messages = warning")
+        for folder in ("ddl", "gold"):
+            for f in sorted((ROOT / "sql" / folder).glob("*.sql")):
+                conn.execute(f.read_text(encoding="utf-8"))
+        conn.execute(
+            "INSERT INTO bronze.api_pages (endpoint, params, fetched_at, run_id, body) "
+            "VALUES (%s, '{\"symbol\": \"BTCUSDT\"}', now(), 'test', %s)",
+            (EXCHANGE_INFO_PATH, json.dumps(snapshot)),
+        )
+    run_scd2(dsn)
+    yield dsn
+    with psycopg.connect(admin, autocommit=True) as conn:
+        conn.execute(f"DROP DATABASE IF EXISTS {GATE_DB} WITH (FORCE)")
+
+
+@pytest.fixture
+def built(gate_dsn):
+    """Four clean, built days, D last. Each test then breaks something on D."""
+    with psycopg.connect(gate_dsn, autocommit=True) as conn:
+        conn.execute("TRUNCATE raw.binance_agg_trades, meta.gold_partitions, meta.check_results")
+        conn.execute("TRUNCATE gold.fact_trade, gold.fact_market_minute")
+        conn.execute(
+            """INSERT INTO raw.binance_agg_trades (symbol, agg_trade_id, price, qty, first_trade_id,
+                   last_trade_id, ts_us, is_buyer_maker, is_best_match, source)
+               SELECT 'BTCUSDT', i, 97000, 0.01, i * 2, i * 2 + 1, %s + i * (86400000000 / %s), true, true,
+                      'binance_bulk'
+               FROM generate_series(0, 4 * %s - 1) AS i""",
+            (day_window(FIRST_DAY)["lo_us"], PER_DAY, PER_DAY),
+        )
+        run_build_gold(gate_dsn, FIRST_DAY, D, "BTCUSDT", "build")
+        yield conn
+
+
+MID = 3 * PER_DAY + 100  # a trade in the middle of D
+ON_D = "trade_time >= '2024-12-10 00:00+00' AND trade_time < '2024-12-11 00:00+00'"
+ONE_MINUTE = "minute_utc = (SELECT max(minute_utc) FROM gold.fact_market_minute)"
+RECONCILE = {"volume_equals_staging_qty", "rows_equal_staging_rows", "trade_count_equals_staging_fills"}
+
+# what is broken -> SQL that breaks it, the checks that must notice (and no others), does it block?
+BREAKS = {
+    "one minute's volume off by 1e-8": (
+        f"UPDATE gold.fact_market_minute SET volume = volume + 0.00000001 WHERE {ONE_MINUTE}",
+        {"volume_equals_staging_qty"},
+        True,
+    ),
+    "one trade missing from fact_trade": (
+        f"DELETE FROM gold.fact_trade WHERE agg_trade_id = {MID}",
+        {"rows_equal_staging_rows"},
+        True,
+    ),
+    "one minute's fill count off by 1": (
+        f"UPDATE gold.fact_market_minute SET trade_count = trade_count + 1 WHERE {ONE_MINUTE}",
+        {"trade_count_equals_staging_fills"},
+        True,
+    ),
+    "a trade reached staging after the build": (
+        f"""INSERT INTO raw.binance_agg_trades (symbol, agg_trade_id, price, qty, first_trade_id,
+                last_trade_id, ts_us, is_buyer_maker, is_best_match, source)
+            SELECT symbol, {4 * PER_DAY}, price, qty, first_trade_id + 2, last_trade_id + 2, ts_us + 1,
+                   is_buyer_maker, is_best_match, 'binance_rest'
+            FROM raw.binance_agg_trades WHERE agg_trade_id = {4 * PER_DAY - 1}""",
+        RECONCILE,
+        True,
+    ),
+    "a hole inside the day in staging": (
+        f"DELETE FROM raw.binance_agg_trades WHERE agg_trade_id = {MID}",
+        RECONCILE | {"staging_ids_gapless"},
+        True,
+    ),
+    "one trade on the unknown instrument": (
+        f"UPDATE gold.fact_trade SET instrument_key = -1 WHERE agg_trade_id = {MID}",
+        {"unknown_instrument_pct"},
+        False,
+    ),
+    "a day with a tenth of the usual trades": (
+        "UPDATE meta.gold_partitions SET output_rows = output_rows * 10 WHERE day < '2024-12-10'",
+        {"trades_vs_recent_days"},
+        False,
+    ),
+}
+
+
+def gate(dsn: str, **kw) -> list[CheckResult]:
+    return run_quality_gate(dsn, "BTCUSDT", D, "gate", **kw)
+
+
+def not_passed(results: list[CheckResult]) -> set[str]:
+    return {r.check for r in results if r.status != PASS}
+
+
+def test_clean_day_passes_every_check(gate_dsn, built):
+    assert not_passed(gate(gate_dsn)) == set()
+
+
+@pytest.mark.parametrize("name", BREAKS)
+def test_each_break_is_seen_by_the_right_checks(gate_dsn, built, name):
+    sql, expected, blocks = BREAKS[name]
+    assert built.execute(sql).rowcount > 0  # the break really happened
+    results = gate(gate_dsn)
+    assert not_passed(results) == expected
+    assert bool(blocking(results)) is blocks
+
+
+def test_duplicate_rows_are_seen_once_the_primary_key_is_gone(gate_dsn, built):
+    built.execute("ALTER TABLE gold.fact_trade DROP CONSTRAINT fact_trade_pk")
+    try:
+        built.execute(
+            f"""INSERT INTO gold.fact_trade (venue_key, symbol, agg_trade_id, instrument_key, trade_time, price,
+                    qty, first_trade_id, last_trade_id, is_buyer_maker, is_best_match, source, load_run_id)
+                SELECT venue_key, symbol, agg_trade_id, instrument_key, trade_time, price, qty, first_trade_id,
+                       last_trade_id, is_buyer_maker, is_best_match, source, 'dup'
+                FROM gold.fact_trade WHERE agg_trade_id = {MID} AND {ON_D}"""
+        )
+        assert not_passed(gate(gate_dsn)) == {"no_duplicate_grain_keys", "rows_equal_staging_rows"}
+    finally:
+        built.execute("TRUNCATE gold.fact_trade")
+        built.execute(
+            "ALTER TABLE gold.fact_trade ADD CONSTRAINT fact_trade_pk PRIMARY KEY (venue_key, symbol, agg_trade_id)"
+        )
+
+
+def test_every_shipped_check_has_a_break_that_trips_it():
+    """Add a check to checks.yml without proving it can fail, and this test fails."""
+    proven = {"no_duplicate_grain_keys"}.union(*(expected for _, expected, _ in BREAKS.values()))
+    assert {s.name for s in load_checks()} == proven
+
+
+def test_a_day_that_was_never_built_is_blocked(gate_dsn, built):
+    results = run_quality_gate(gate_dsn, "BTCUSDT", D + timedelta(days=30), "gate")
+    assert blocking(results)
+
+
+def test_a_broken_query_blocks_and_the_other_checks_still_run(gate_dsn, built, tmp_path):
+    path = tmp_path / "checks.yml"
+    path.write_text(
+        """checks:
+  - {name: typo, severity: warn, sql: SELECT nope FROM gold.fact_trade}
+  - {name: writes, severity: warn, sql: "DELETE FROM gold.fact_trade RETURNING 1, 1, true"}
+  - {name: fine, severity: error, sql: "SELECT 1, 1, true"}
+""",
+        encoding="utf-8",
+    )
+    results = gate(gate_dsn, checks_file=path)
+    assert [r.status for r in results] == [ERROR, ERROR, PASS]
+    assert [r.check for r in blocking(results)] == ["typo", "writes"]
+    assert built.execute("SELECT count(*) FROM gold.fact_trade").fetchone()[0] == 4 * PER_DAY
+
+
+def test_every_verdict_is_kept_across_a_rerun_with_the_same_run_id(gate_dsn, built):
+    built.execute(BREAKS["one trade missing from fact_trade"][0])
+    gate(gate_dsn)
+    run_build_gold(gate_dsn, D, D, "BTCUSDT", "repair")
+    gate(gate_dsn)
+    history = built.execute(
+        "SELECT status FROM meta.check_results WHERE check_name = 'rows_equal_staging_rows' ORDER BY id"
+    ).fetchall()
+    assert history == [(FAIL,), (PASS,)]
