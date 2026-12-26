@@ -4,7 +4,7 @@
 PG_CONTAINER ?= dw_postgres
 SYMBOL       ?= BTCUSDT
 MAX_PAGES    ?= 100
-DDL          := sql/ddl/01_bronze_meta.sql sql/ddl/02_raw_binance.sql sql/ddl/03_snapshot_state.sql sql/ddl/04_gold_partitions.sql
+DDL          := sql/ddl/01_bronze_meta.sql sql/ddl/02_raw_binance.sql sql/ddl/03_snapshot_state.sql sql/ddl/04_gold_partitions.sql sql/ddl/05_pipeline_runs.sql
 GOLD_DDL     := sql/gold/00_extensions.sql sql/gold/01_dimensions.sql sql/gold/02_facts.sql sql/gold/03_seed.sql
 # psql inside the container, stopping at the first error; NOTICEs ("already exists, skipping") hidden
 PSQL         := docker exec -i -e PGOPTIONS="-c client_min_messages=warning" $(PG_CONTAINER) \
@@ -62,7 +62,7 @@ gold: up
 # dim_instrument history by replaying the bronze exchangeInfo snapshots in order (T055).
 gold-reset: up
 	@if [ "$(CONFIRM)" != "yes" ]; then echo "refusing: this drops schema gold and all its data. Run: make gold-reset CONFIRM=yes"; exit 1; fi
-	$(PSQL) -c "DROP SCHEMA IF EXISTS gold CASCADE; DELETE FROM meta.snapshot_state WHERE source = 'binance_exchangeinfo'"
+	$(PSQL) -c "DROP SCHEMA IF EXISTS gold CASCADE; DELETE FROM meta.gold_partitions; DELETE FROM meta.snapshot_state WHERE source = 'binance_exchangeinfo'"
 	@"$(MAKE)" --no-print-directory gold
 
 # --- Airflow (T072) ------------------------------------------------------------
