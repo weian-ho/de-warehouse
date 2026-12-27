@@ -15,7 +15,7 @@ trade id it landed in bronze.
 import logging
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -535,3 +535,40 @@ def run_quality_gate(
                 r.expected,
             )
     return results
+
+
+# ---- the gate's verdicts as an alert (T081) ------------------------------------------------------
+RUNBOOK = "docs/runbook.md"  # one "## <check name>" section per check; a test keeps the two in step
+
+
+def format_alert(results: Iterable[CheckResult]) -> str:
+    """Per verdict: which check, expected and observed, and where to read what to do next."""
+    return "\n".join(
+        f"check: {r.check} ({r.severity}{', could not run' if r.status == ERROR else ''})\n"
+        f"expected {r.expected} \u00b7 observed {r.observed}\n"
+        f"next: {RUNBOOK}#{r.check}"
+        for r in results
+    )
+
+
+VERDICTS_SQL = """
+SELECT check_name, symbol || '/' || day, status, observed, expected, severity
+FROM meta.check_results
+WHERE run_id = %(run_id)s
+  AND checked_at = (SELECT max(checked_at) FROM meta.check_results
+                    WHERE run_id = %(run_id)s AND checked_at >= %(since)s)
+ORDER BY id
+"""
+
+
+def run_verdicts(dsn: str, run_id: str, since: datetime) -> list[CheckResult]:
+    """The newest gate evaluation of a run, if there is one after `since` (when the gate task started).
+
+    Without `since`, a gate that broke before judging anything would be reported with the verdicts of
+    an earlier evaluation: clearing a task keeps the run_id.
+    """
+    try:
+        with psycopg.connect(dsn, connect_timeout=5) as conn:
+            return [CheckResult(*r) for r in conn.execute(VERDICTS_SQL, {"run_id": run_id, "since": since})]
+    except psycopg.Error as exc:
+        raise TransientError(f"cannot read meta.check_results: {str(exc).splitlines()[0]}") from exc

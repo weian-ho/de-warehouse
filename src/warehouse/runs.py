@@ -30,7 +30,7 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, datetime
 from urllib.parse import urlsplit
 
 import psycopg
@@ -128,7 +128,7 @@ def record_run(
 
 # ---- T079: alerts --------------------------------------------------------------------------------
 PROBLEMS_SQL = """
-SELECT task, attempt, status, error, day, symbol
+SELECT task, attempt, status, error, day, symbol, started_at
 FROM (SELECT DISTINCT ON (task) * FROM meta.pipeline_runs
       WHERE dag_id = %s AND run_id = %s ORDER BY task, id DESC) AS last_attempts
 WHERE status NOT IN ('success', 'skipped')
@@ -144,6 +144,7 @@ class Problem:
     error: str | None
     day: date | None
     symbol: str | None
+    started_at: datetime
 
     def __str__(self) -> str:
         if self.status == "running":  # started, never finished: nobody was left to write the end
