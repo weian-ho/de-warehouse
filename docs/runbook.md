@@ -223,3 +223,15 @@ The gate never got to judge the day. The alert names the task and the error.
 | died without reporting an error | killed, out of memory, or the container stopped | `make airflow-ps`, then clear the task |
 | failed before it was recorded | `.env` or `config.yaml` is broken | `uv run warehouse show-config` |
 | cannot read meta.pipeline_runs, or database unavailable | Postgres is down | `make up`, then clear the failed task |
+
+
+## A day is dirty
+
+`v_last_30_days` shows `dirty`: the day was right when it was
+built, but its inputs have changed since.
+
+Run `uv run warehouse find-dirty-days`. It says why and prints
+the repair commands.
+
+If trades are **gone from staging**, reload staging first:
+gold may be the better copy.

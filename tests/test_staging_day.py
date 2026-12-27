@@ -1,4 +1,5 @@
 """Is one UTC day right? T073: day completeness checks and the daily-file download. T077: the quality gate.
+T082: days whose inputs changed after they were built.
 
 No network, no Airflow. The last section runs quality/checks.yml on a real, throwaway Postgres
 database and is SKIPPED (not failed) if Postgres can't be reached.
@@ -18,7 +19,14 @@ from warehouse.bulk import bulk_url, download_day, missing_file_error
 from warehouse.config import get_settings
 from warehouse.errors import PermanentError, TransientError
 from warehouse.extract import EXCHANGE_INFO_PATH
-from warehouse.gold import day_window, run_build_gold
+from warehouse.gold import (
+    PublishedDay,
+    day_window,
+    find_dirty_days,
+    format_dirty_days,
+    mark_day,
+    run_build_gold,
+)
 from warehouse.scd2 import run_scd2
 from warehouse.validate import (
     ERROR,
@@ -477,3 +485,117 @@ def test_run_verdicts_are_the_newest_evaluation_after_the_gate_started(gate_dsn,
     run_build_gold(gate_dsn, D, D, "BTCUSDT", "repair")
     gate(gate_dsn)
     assert blocking(run_verdicts(gate_dsn, "gate", first_start)) == []
+
+
+# ==== T082: dirty days ============================================================================
+def dirty(dsn: str, **kw) -> dict[date, list[str]]:
+    return {d.day: d.reasons for d in find_dirty_days(dsn, **kw)[1]}
+
+
+def statuses(conn) -> set[tuple]:
+    return set(conn.execute("SELECT table_name, status FROM meta.gold_partitions WHERE day = %s", (D,)))
+
+
+CLEAN = {("fact_trade", "built"), ("fact_market_minute", "built")}
+MARKED = {("fact_trade", "dirty"), ("fact_market_minute", "dirty")}
+
+
+def test_untouched_days_are_clean(gate_dsn, built):
+    assert find_dirty_days(gate_dsn) == (4, [])
+
+
+@pytest.mark.parametrize(
+    "change, reason",
+    [
+        (BREAKS["a trade reached staging after the build"][0], "1 trade(s) arrived after the build"),
+        (
+            f"DELETE FROM raw.binance_agg_trades WHERE agg_trade_id = {4 * PER_DAY - 1}",
+            "1 trade(s) are gone from staging",
+        ),
+        (
+            f"UPDATE raw.binance_agg_trades SET price = 96000 WHERE agg_trade_id = {MID}",
+            "same trades, corrected values",
+        ),
+        (
+            f"UPDATE raw.binance_agg_trades SET qty = 0.02 WHERE agg_trade_id = {MID}",
+            "same trades, corrected values",
+        ),
+        # the day was built before any snapshot had been loaded
+        (
+            "UPDATE meta.gold_partitions SET snapshot_page_id = NULL WHERE day = '2024-12-10'",
+            "a newer instrument version covers this day",
+        ),
+    ],
+)
+def test_a_changed_input_is_found_marked_and_cured_by_a_rebuild(gate_dsn, built, change, reason):
+    assert built.execute(change).rowcount > 0
+    assert dirty(gate_dsn) == {D: [reason]}  # that day, that reason, and no other day
+    assert statuses(built) == MARKED
+    run_build_gold(gate_dsn, D, D, "BTCUSDT", "rebuild")
+    assert statuses(built) == CLEAN
+    assert dirty(gate_dsn) == {}
+
+
+def test_a_late_trade_is_found_even_if_its_loaded_at_is_older_than_the_build(gate_dsn, built):
+    """The T064 blind spot: loaded_at says 'before the build', yet the build never saw the row."""
+    built.execute(BREAKS["a trade reached staging after the build"][0])
+    built.execute("UPDATE raw.binance_agg_trades SET loaded_at = '2020-01-01'")
+    assert list(dirty(gate_dsn)) == [D]
+
+
+def test_a_version_that_starts_after_the_day_does_not_make_it_dirty(gate_dsn, built):
+    built.execute("UPDATE meta.gold_partitions SET snapshot_page_id = NULL")
+    built.execute(
+        "UPDATE gold.dim_instrument SET valid_from = '2024-12-10 00:00+00' WHERE symbol = 'BTCUSDT'"
+    )
+    try:
+        assert list(dirty(gate_dsn)) == [D]  # the three days before it keep -1: a rebuild would not help
+    finally:
+        built.execute("UPDATE gold.dim_instrument SET valid_from = '-infinity' WHERE symbol = 'BTCUSDT'")
+
+
+def test_days_built_before_t082_are_compared_on_what_they_recorded(gate_dsn, built):
+    built.execute("UPDATE meta.gold_partitions SET staging_quote = NULL")
+    assert dirty(gate_dsn) == {}
+    built.execute(BREAKS["a trade reached staging after the build"][0])
+    assert list(dirty(gate_dsn)) == [D]
+
+
+def test_a_mark_is_removed_when_staging_is_back_to_what_the_build_used(gate_dsn, built):
+    built.execute(f"UPDATE raw.binance_agg_trades SET price = 96000 WHERE agg_trade_id = {MID}")
+    dirty(gate_dsn)
+    built.execute(f"UPDATE raw.binance_agg_trades SET price = 97000 WHERE agg_trade_id = {MID}")
+    assert dirty(gate_dsn) == {} and statuses(built) == CLEAN
+
+
+def test_a_day_rebuilt_while_it_was_being_judged_is_not_marked(gate_dsn, built):
+    built.execute(f"UPDATE raw.binance_agg_trades SET price = 96000 WHERE agg_trade_id = {MID}")
+    _, (judged,) = find_dirty_days(gate_dsn)
+    run_build_gold(gate_dsn, D, D, "BTCUSDT", "meanwhile")
+    mark_day(built, PublishedDay(**{**judged.__dict__, "status": "built"}))
+    assert statuses(built) == CLEAN
+
+
+def test_range_and_symbol_limit_the_search(gate_dsn, built):
+    built.execute(f"UPDATE raw.binance_agg_trades SET price = 96000 WHERE agg_trade_id IN (0, {MID})")
+    assert list(dirty(gate_dsn)) == [FIRST_DAY, D]
+    assert list(dirty(gate_dsn, start=D)) == [D]
+    assert list(dirty(gate_dsn, end=FIRST_DAY)) == [FIRST_DAY]
+    assert find_dirty_days(gate_dsn, symbol="ETHBTC") == (0, [])
+
+
+def test_the_repair_commands():
+    def day(n, rows_now, symbol="BTCUSDT"):
+        return PublishedDay(date(2024, 12, n), symbol, datetime.now(UTC), "built", 10, rows_now, True, False)
+
+    text = format_dirty_days(9, [day(1, 11), day(2, 12), day(4, 11), day(5, 9)])
+    assert [
+        line.strip() for line in text.split("To repair:\n")[1].splitlines() if "quality-gate" not in line
+    ] == [
+        "uv run warehouse build-gold --start 2024-12-01 --end 2024-12-02 --symbol BTCUSDT",
+        "uv run warehouse build-gold --start 2024-12-04 --end 2024-12-04 --symbol BTCUSDT",
+        "uv run warehouse backfill --start 2024-12-05 --end 2024-12-05 --symbol BTCUSDT"
+        "      # first: reload staging from the daily files",
+        "uv run warehouse build-gold --start 2024-12-05 --end 2024-12-05 --symbol BTCUSDT",
+    ]
+    assert text.count("quality-gate") == 4
