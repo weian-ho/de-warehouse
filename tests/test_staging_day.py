@@ -31,11 +31,14 @@ from warehouse.validate import (
     check_day,
     day_proven_by_staging,
     decide_check,
+    format_alert,
     load_checks,
     run_quality_gate,
+    run_verdicts,
 )
 
 D = date(2024, 12, 10)
+ROOT = Path(__file__).resolve().parents[1]
 
 
 LO = 1_733_788_800_000_000  # 2024-12-10 00:00 UTC in µs
@@ -183,6 +186,30 @@ def test_what_blocks(status, severity, blocks):
     assert bool(blocking([CheckResult("c", "t", status, "o", "e", severity)])) is blocks
 
 
+# ---- the alert (T081) ----------------------------------------------------------------------------
+def test_alert_names_check_severity_expected_observed_and_next_step():
+    failed = CheckResult("staging_ids_gapless", "t", FAIL, "199", "200", "error")
+    broken = CheckResult("unknown_instrument_pct", "t", ERROR, "no such column", "a query that runs", "warn")
+    assert format_alert([failed, broken]).splitlines() == [
+        "check: staging_ids_gapless (error)",
+        "expected 200 · observed 199",
+        "next: docs/runbook.md#staging_ids_gapless",
+        "check: unknown_instrument_pct (warn, could not run)",
+        "expected a query that runs · observed no such column",
+        "next: docs/runbook.md#unknown_instrument_pct",
+    ]
+
+
+def test_every_next_step_exists_in_the_runbook():
+    headings = {
+        line[3:].strip()
+        for line in (ROOT / "docs" / "runbook.md").read_text(encoding="utf-8").splitlines()
+        if line.startswith("## ")
+    }
+    missing = {s.name for s in load_checks()} | {"A task failed"}
+    assert missing - headings == set()
+
+
 # ---- load_checks: a mistake in the file stops the gate ----------------------------------------------
 OK_CHECK = "{name: a, severity: error, sql: SELECT 1}"
 
@@ -208,7 +235,6 @@ def test_bad_check_file_is_refused(tmp_path, text, message):
 
 
 # ---- the shipped checks on a real database: every check must be able to FAIL ---------------------------
-ROOT = Path(__file__).resolve().parents[1]
 GATE_DB = "warehouse_gate_test"  # its own database: never the real one, never another test module's
 PER_DAY = 200
 FIRST_DAY = D - timedelta(days=3)  # 3 earlier days: enough history for trades_vs_recent_days
@@ -436,3 +462,18 @@ def test_every_verdict_is_kept_across_a_rerun_with_the_same_run_id(gate_dsn, bui
         "SELECT status FROM meta.check_results WHERE check_name = 'rows_equal_staging_rows' ORDER BY id"
     ).fetchall()
     assert history == [(FAIL,), (PASS,)]
+
+
+def test_run_verdicts_are_the_newest_evaluation_after_the_gate_started(gate_dsn, built):
+    now = "SELECT clock_timestamp()"
+    first_start = built.execute(now).fetchone()[0]
+    built.execute(BREAKS["one trade missing from fact_trade"][0])
+    gate(gate_dsn)
+    assert [r.check for r in blocking(run_verdicts(gate_dsn, "gate", first_start))] == [
+        "rows_equal_staging_rows"
+    ]
+    second_start = built.execute(now).fetchone()[0]  # cleared, but it broke before judging anything
+    assert run_verdicts(gate_dsn, "gate", second_start) == []
+    run_build_gold(gate_dsn, D, D, "BTCUSDT", "repair")
+    gate(gate_dsn)
+    assert blocking(run_verdicts(gate_dsn, "gate", first_start)) == []

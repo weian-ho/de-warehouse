@@ -33,6 +33,7 @@ from pydantic import ValidationError
 from warehouse.config import AlertSettings, Settings, get_settings
 from warehouse.errors import Banned, PermanentError, WarehouseError
 from warehouse.runs import Problem, Run, record_run, run_problems, send_alert
+from warehouse.validate import RUNBOOK, CheckResult, blocking, format_alert, run_verdicts
 
 logger = logging.getLogger(__name__)
 
@@ -143,25 +144,35 @@ def day_task(context: Any) -> Iterator[DayTask]:
 
 
 # ---- alerts (T079) ----------------------------------------------------------------------------------
+TASK_FAILED = f"{RUNBOOK}#a-task-failed"
 MAX_ERROR_IN_ALERT = 1200  # leaves room for the run and the link, which must never be cut off
 
 
 def alert_message(
     context: Any, headline: str, detail: str, day: Any = None, symbol: str | None = None
 ) -> str:
-    """What a person needs first: what, which day, why, and where to look."""
+    """[FAIL] pipeline, day, symbol, run - then what is wrong and what to do next - then the log."""
     ti = context.get("ti")
-    lines = [f"{headline}: {ti.dag_id if ti else context['dag'].dag_id}"]
     with suppress(Exception):  # ingest_now has no single day
         day = day or interval_day(context)
-    if day:
-        lines.append(f"day {day}" + (f", {symbol}" if symbol else ""))
+    title = [f"[{headline}] {ti.dag_id if ti else context['dag'].dag_id}"]
+    title += [f"day {day}"] if day else []
+    title += [symbol] if symbol else []
+    title.append(f"run {context['run_id']}")
     if len(detail) > MAX_ERROR_IN_ALERT:
         detail = detail[:MAX_ERROR_IN_ALERT] + " ..."
-    lines += ["```" + detail.replace("```", "'''") + "```", f"run {context['run_id']}"]
+    lines = [" \u00b7 ".join(title), "```" + detail.replace("```", "'''") + "```"]
     if ti:
-        lines.append(f"log {ti.log_url}")
+        lines.append(f"log: {ti.log_url}")
     return "\n".join(lines)
+
+
+def problem_detail(dsn: str, run_id: str, problem: Problem) -> str:
+    """A blocked gate is described by its verdicts (T081), any other failure by its error."""
+    if problem.task == "quality_gate":
+        if verdicts := blocking(run_verdicts(dsn, run_id, problem.started_at)):
+            return format_alert(verdicts)
+    return f"{problem}\nnext: {TASK_FAILED}"
 
 
 def _send(message: str) -> None:
@@ -184,23 +195,25 @@ def alert_on_failure(context: Any) -> None:
     try:
         dsn = load_settings().dsn.get_secret_value()
         problems = run_problems(dsn, context["dag"].dag_id, context["run_id"])
-        detail = "\n".join(str(p) for p in problems) or (
-            f"{ti.task_id if ti else 'a task'} failed before it was recorded. Check .env / config.yaml, then the log."
+        detail = "\n".join(problem_detail(dsn, context["run_id"], p) for p in problems) or (
+            f"{ti.task_id if ti else 'a task'} failed before it was recorded. "
+            f"Check .env / config.yaml, then the log.\nnext: {TASK_FAILED}"
         )
     except Exception as exc:  # the database may be the very thing that is down: alert all the same
         why = str(exc) if isinstance(exc, (WarehouseError, AirflowFailException)) else type(exc).__name__
-        detail = f"{ti.task_id if ti else 'a task'} failed; no details, because: {why}"
+        detail = f"{ti.task_id if ti else 'a task'} failed; no details, because: {why}\nnext: {TASK_FAILED}"
     first = problems[0] if problems else None
     try:
-        _send(alert_message(context, "FAILED", detail, first and first.day, first and first.symbol))
+        _send(alert_message(context, "FAIL", detail, first and first.day, first and first.symbol))
     except Exception as exc:
         logger.error("alert NOT sent, could not build it: %s", type(exc).__name__)
 
 
-def alert_warning(context: Any, detail: str, day: date, symbol: str) -> None:
-    """Something a person should know about that did not stop the run. Sent by the task itself."""
+def alert_warning(context: Any, warnings: list[CheckResult], day: date, symbol: str) -> None:
+    """Failed `warn` checks: a person should know, but the run goes on. Sent by the task itself."""
     try:
-        _send(alert_message(context, "WARNING", detail, day, symbol))
+        detail = format_alert(warnings)
+        _send(alert_message(context, "WARN", detail, day, symbol))
     except Exception as exc:  # the task has succeeded, and that must stand
         logger.error("alert NOT sent, could not build it: %s", type(exc).__name__)
 

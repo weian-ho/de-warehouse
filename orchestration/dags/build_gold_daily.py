@@ -101,7 +101,7 @@ def build_gold_daily():
                 # gives the same answer. The verdicts are already committed.
                 raise PermanentError("quality gate blocked:\n" + format_summary(t.run_id, blocked))
         if warnings := [r for r in results if r.status != PASS]:  # T076: warn = publish, but tell someone
-            alert_warning(ctx, format_summary(t.run_id, warnings), t.day, t.symbol)
+            alert_warning(ctx, warnings, t.day, t.symbol)
         return {
             "passed": sum(r.status == PASS for r in results),
             "warnings": [r.check for r in warnings],
