@@ -4,6 +4,8 @@ a full recomputation within the day.
     uv run warehouse build-gold --day 2024-12-31 [--symbol BTCUSDT]
     uv run warehouse build-gold --start 2024-12-01 --end 2024-12-31 [--symbol BTCUSDT]   (T068)
 
+    uv run warehouse find-dirty-days [--symbol S] [--start D] [--end D]                 (T082)
+
 One transaction:
   0. lock         one build per (symbol, day) at a time
   1. input gate   staging must hold the day, with no hole in its trade ids
@@ -82,12 +84,13 @@ SNAPSHOT_SQL = "SELECT last_page_id FROM meta.snapshot_state WHERE source = 'bin
 RECORD_SQL = """
 INSERT INTO meta.gold_partitions
        (table_name, day, symbol, status, built_at, run_id, staging_rows, staging_qty,
-        snapshot_page_id, output_rows, unknown_instrument_rows)
+        staging_quote, snapshot_page_id, output_rows, unknown_instrument_rows)
 VALUES (%(table_name)s, %(day)s, %(symbol)s, 'built', now(), %(run_id)s, %(staging_rows)s, %(staging_qty)s,
-        %(snapshot_page_id)s, %(output_rows)s, %(unknown_rows)s)
+        %(staging_quote)s, %(snapshot_page_id)s, %(output_rows)s, %(unknown_rows)s)
 ON CONFLICT (table_name, day, symbol) DO UPDATE
 SET status = 'built', built_at = now(), run_id = EXCLUDED.run_id,
     staging_rows = EXCLUDED.staging_rows, staging_qty = EXCLUDED.staging_qty,
+    staging_quote = EXCLUDED.staging_quote,
     snapshot_page_id = EXCLUDED.snapshot_page_id, output_rows = EXCLUDED.output_rows,
     unknown_instrument_rows = EXCLUDED.unknown_instrument_rows
 """
@@ -188,6 +191,7 @@ def build_day(conn: psycopg.Connection, day: date, symbol: str, run_id: str) -> 
             **params,
             "staging_rows": s_rows,
             "staging_qty": s_qty,
+            "staging_quote": s_quote,
             "snapshot_page_id": snap[0] if snap else None,
         }
         for table_name, output_rows, unknown in (
@@ -276,3 +280,134 @@ def run_build_gold(dsn: str, start: date, end: date, symbol: str, run_id: str) -
                 sum(r.minutes for r in results),
             )
     return results
+
+
+# ---- T082: which published days would come out differently if they were built again? ---------------
+#
+# A build records what it USED (meta.gold_partitions). This compares that with what is there NOW:
+#   late facts        more rows in staging than the build read
+#   lost rows         fewer rows: staging is damaged, and gold may be the better copy
+#   corrected values  same number of rows, different total qty or value
+#   late dimension    an instrument version covering the day, from a snapshot the build had not seen
+#
+# It compares CONTENT, never timestamps. loaded_at is the START of the loading transaction, so a slow
+# load can commit after the build and still look older than it (the T064 blind spot).
+DIRTY_SQL = """
+SELECT p.day, p.symbol, p.built_at, p.status,
+       p.staging_rows, s.rows_,
+       (s.qty <> p.staging_qty OR s.quote <> coalesce(p.staging_quote, s.quote)) AS values_differ,
+       EXISTS (SELECT 1 FROM gold.dim_instrument d JOIN gold.dim_venue v USING (venue_key)
+               WHERE v.venue_code = 'binance' AND d.symbol = p.symbol
+                 AND d.valid_from < (p.day + 1)::timestamp AT TIME ZONE 'UTC'
+                 AND d.valid_to   >  p.day::timestamp      AT TIME ZONE 'UTC'
+                 AND d.snapshot_page_id > coalesce(p.snapshot_page_id, 0)) AS late_dimension
+FROM meta.gold_partitions p
+CROSS JOIN LATERAL (
+    SELECT count(*) AS rows_, coalesce(sum(qty), 0) AS qty, coalesce(sum(price * qty), 0) AS quote
+    FROM raw.binance_agg_trades r
+    WHERE r.symbol = p.symbol
+      AND r.ts_us >= (extract(epoch FROM p.day::timestamp) * 1000000)::bigint
+      AND r.ts_us <  (extract(epoch FROM p.day::timestamp + interval '1 day') * 1000000)::bigint
+) s
+WHERE p.table_name = 'fact_trade'            -- both tables of a day are built together, from this input
+  AND (%(symbol)s::text IS NULL OR p.symbol = %(symbol)s)
+  AND p.day >= coalesce(%(start)s::date, '-infinity') AND p.day <= coalesce(%(end)s::date, 'infinity')
+ORDER BY p.symbol, p.day
+"""
+
+# built_at must still be the one that was judged: a rebuild that finished meanwhile is not dirty.
+MARK_SQL = """
+UPDATE meta.gold_partitions SET status = %s
+WHERE day = %s AND symbol = %s AND built_at = %s AND status <> %s
+"""
+
+
+@dataclass(frozen=True)
+class PublishedDay:
+    day: date
+    symbol: str
+    built_at: datetime
+    status: str
+    rows_at_build: int
+    rows_now: int
+    values_differ: bool
+    late_dimension: bool
+
+    @property
+    def lost_rows(self) -> bool:
+        return self.rows_now < self.rows_at_build
+
+    @property
+    def reasons(self) -> list[str]:
+        """Why a rebuild would change this day. Empty = clean."""
+        out = []
+        diff = self.rows_now - self.rows_at_build
+        if diff > 0:
+            out.append(f"{diff:,} trade(s) arrived after the build")
+        elif diff < 0:
+            out.append(f"{-diff:,} trade(s) are gone from staging")
+        elif self.values_differ:
+            out.append("same trades, corrected values")
+        if self.late_dimension:
+            out.append("a newer instrument version covers this day")
+        return out
+
+
+def find_dirty_days(
+    dsn: str, symbol: str | None = None, start: date | None = None, end: date | None = None
+) -> tuple[int, list[PublishedDay]]:
+    """Compare every published day in the range with its inputs, and set its status to match.
+
+    Returns (days checked, dirty days). It rebuilds nothing: that is for the caller to decide.
+    """
+    try:
+        with psycopg.connect(dsn) as conn:
+            days = [
+                PublishedDay(*row)
+                for row in conn.execute(DIRTY_SQL, {"symbol": symbol, "start": start, "end": end})
+            ]
+            for d in days:
+                mark_day(conn, d)
+    except psycopg.Error as exc:
+        first = str(exc).splitlines()[0]
+        if isinstance(exc, psycopg.OperationalError):
+            raise TransientError(f"database unavailable: {first}") from exc
+        raise PermanentError(f"cannot compare published days: {first} - run: make up && make gold") from exc
+    dirty = [d for d in days if d.reasons]
+    logger.info("%s published day(s) checked, %s dirty", len(days), len(dirty))
+    return len(days), dirty
+
+
+def mark_day(conn: psycopg.Connection, d: PublishedDay) -> None:
+    status = "dirty" if d.reasons else "built"
+    if status != d.status:
+        conn.execute(MARK_SQL, (status, d.day, d.symbol, d.built_at, status))
+
+
+def format_dirty_days(checked: int, dirty: list[PublishedDay]) -> str:
+    """What is dirty, why, and the commands that repair it (consecutive days as one range)."""
+    if not dirty:
+        return f"{checked} published day(s) checked: all match their inputs"
+    lines = [f"{len(dirty)} of {checked} published day(s) are dirty", ""]
+    lines += [f"{d.day}  {d.symbol:10s}  {'; '.join(d.reasons)}" for d in dirty]
+    ranges: list[list[PublishedDay]] = []
+    for d in dirty:
+        last = ranges[-1][-1] if ranges else None
+        if last and (last.symbol, last.day + timedelta(days=1), last.lost_rows) == (
+            d.symbol,
+            d.day,
+            d.lost_rows,
+        ):
+            ranges[-1].append(d)
+        else:
+            ranges.append([d])
+    lines += ["", "To repair:"]
+    for r in ranges:
+        span = f"--start {r[0].day} --end {r[-1].day} --symbol {r[0].symbol}"
+        if r[0].lost_rows:  # rebuilding gold now would copy the damage, or refuse
+            lines.append(
+                f"  uv run warehouse backfill {span}      # first: reload staging from the daily files"
+            )
+        lines.append(f"  uv run warehouse build-gold {span}")
+        lines += [f"  uv run warehouse quality-gate --day {d.day} --symbol {d.symbol}" for d in r]
+    return "\n".join(lines)
