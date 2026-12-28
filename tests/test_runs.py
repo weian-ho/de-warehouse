@@ -222,15 +222,21 @@ def step(conn, task, status, at, *, run="run1", dag=DAG, attempt=1, day=YESTERDA
     )
 
 
-def gold(conn, at, day=YESTERDAY, status="built"):
-    """The day was (re)built `at` minutes ago."""
+def gold(conn, at, day=YESTERDAY, status="built", serving="this build"):
+    """The day was (re)built `at` minutes ago, and readers get `serving`: this build, an older one or None."""
     for table, out in (("fact_trade", 500), ("fact_market_minute", 60)):
         conn.execute(
             """INSERT INTO meta.gold_partitions
-               VALUES (%s, %s, 'X', %s, now() - %s * interval '1 minute', 'run1', 500, 1, 1, %s, 0)
+                   (table_name, day, symbol, status, built_at, run_id, staging_rows, staging_qty,
+                    output_rows, unknown_instrument_rows, serving_built_at)
+               SELECT %(table)s, %(day)s, 'X', %(status)s, t.built_at, 'run1', 500, 1, %(out)s, 0,
+                      CASE %(serving)s WHEN 'this build' THEN t.built_at
+                                       WHEN 'an older one' THEN t.built_at - interval '1 day' END
+               FROM (SELECT now() - %(at)s * interval '1 minute' AS built_at) t
                ON CONFLICT (table_name, day, symbol)
-               DO UPDATE SET built_at = EXCLUDED.built_at, status = EXCLUDED.status""",
-            (table, day, status, at, out),
+               DO UPDATE SET built_at = EXCLUDED.built_at, status = EXCLUDED.status,
+                             serving_built_at = EXCLUDED.serving_built_at""",
+            {"table": table, "day": day, "status": status, "at": at, "out": out, "serving": serving},
         )
 
 
@@ -266,7 +272,7 @@ def test_a_good_day(conn):
     step(conn, "quality_gate", "success", 10)
     verdicts(conn, 9, *PASSED)
     r = screen(conn)
-    assert status(conn) == ("built", "PASS", "live")
+    assert status(conn) == ("built", "PASS", "published")
     assert (r["staging_rows"], r["trade_rows"], r["minute_rows"]) == (500, 500, 60)
     assert r["work_time"] == timedelta(minutes=6)  # 2 + 3 + 1: the superseded attempt is not counted
     assert (r["attempts"], r["last_error"]) == (2, None)  # the retry succeeded, so it is no longer an error
@@ -289,7 +295,7 @@ def test_a_day_on_which_nothing_ran_is_shown_as_missing(conn):
 )
 def test_a_day_that_was_not_built(conn, task_status, started, shown):
     step(conn, "validate_staging", task_status, started)
-    assert status(conn) == (shown, "none", "not live")
+    assert status(conn) == (shown, "none", "not published")
 
 
 @pytest.mark.parametrize(
@@ -305,7 +311,7 @@ def test_gate_result(conn, found, shown):
     step(conn, "build_gold_day", "success", 20)
     gold(conn, 19)
     verdicts(conn, 10, *found)
-    assert status(conn) == ("built", shown, "live")  # live even when the gate says FAIL: see T083
+    assert status(conn)[:2] == ("built", shown)
 
 
 def test_a_pass_does_not_carry_over_to_a_later_build(conn):
@@ -316,6 +322,28 @@ def test_a_pass_does_not_carry_over_to_a_later_build(conn):
     step(conn, "build-gold", "success", 20, run="cli", dag=None)
     gold(conn, 19)
     assert screen(conn)["gate_result"] == "stale"
+
+
+def test_a_verdict_on_another_build_is_stale_whatever_its_time_says(conn):
+    """built_at is when the build's transaction STARTED, so an old verdict can look newer than the build."""
+    gold(conn, 20)
+    verdicts(conn, 10, *PASSED)
+    assert screen_any(conn)["gate_result"] == "PASS"
+    conn.execute("UPDATE meta.check_results SET built_at = now() - interval '1 day'")
+    assert screen_any(conn)["gate_result"] == "stale"
+
+
+@pytest.mark.parametrize(
+    "serving, shown",
+    [("this build", "published"), ("an older one", "previous version"), (None, "not published")],
+)
+def test_publish_status_says_which_version_readers_get(conn, serving, shown):
+    gold(conn, 20, serving=serving)
+    assert screen_any(conn)["publish_status"] == shown
+
+
+def screen_any(conn) -> dict:
+    return conn.execute("SELECT * FROM meta.v_day_status").fetchone()
 
 
 def test_only_the_newest_gate_evaluation_counts(conn):
@@ -331,7 +359,7 @@ def test_a_failed_rebuild_shows_as_failed_while_the_old_build_stays_live(conn):
     gold(conn, 59)
     step(conn, "validate_staging", "failed", 20, run="run2", error="PermanentError: hole")
     r = screen(conn)
-    assert status(conn)[0::2] == ("failed: validate_staging", "live")
+    assert status(conn)[0::2] == ("failed: validate_staging", "published")
     assert (r["last_run_id"], r["last_error"]) == ("run2", "validate_staging: PermanentError: hole")
 
 

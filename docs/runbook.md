@@ -4,8 +4,7 @@ Every alert ends with `next: docs/runbook.md#<section>`. Go to that section. Eac
 problem usually is, how to confirm it, and how to fix it.
 
 **How urgent is it?** `[FAIL]` = the run stopped and needs you. `[WARN]` = the day is fine to use; look at
-it in working hours. A failed gate means the day is **already visible in gold** (until T083 adds a publish
-step), so tell anyone who is using that day.
+it in working hours. Readers of mart.* never see a day that failed: publish_status says whether they still get the previous version or nothing at all.
 
 Set these first, from the alert. All the commands below use them (Git Bash, from the repo root):
 
@@ -32,7 +31,7 @@ column). The data has not been judged either way. Fix the query, then run the ga
 
 ```bash
 uv run warehouse build-gold --day $D --symbol $S
-uv run warehouse quality-gate --day $D --symbol $S
+uv run warehouse quality-gate --day $D --symbol $S && uv run warehouse publish --day $D --symbol $S
 ```
 
 **B. Staging is wrong or incomplete.** Run the whole pipeline for the day; it reloads the daily file:

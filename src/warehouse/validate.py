@@ -25,7 +25,7 @@ import yaml
 from warehouse.client import AGG_TRADES_PATH
 from warehouse.errors import PermanentError, TransientError
 from warehouse.extract import DDL_HINT, SOURCE
-from warehouse.gold import day_window
+from warehouse.gold import LOCK_SQL, day_window
 
 logger = logging.getLogger(__name__)
 
@@ -485,9 +485,14 @@ def gather_check(conn: psycopg.Connection, spec: CheckSpec, target: str, params:
     return decide_check(spec, target, rows)
 
 
+BUILD_SQL = """
+SELECT built_at, serving_built_at FROM meta.gold_partitions
+WHERE table_name = 'fact_trade' AND symbol = %(symbol)s AND day = %(day)s
+"""
 RECORD_CHECK_SQL = """
-INSERT INTO meta.check_results (run_id, day, symbol, check_name, severity, status, observed, expected)
-VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+INSERT INTO meta.check_results
+       (run_id, day, symbol, check_name, severity, status, observed, expected, built_at)
+VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
 """
 
 
@@ -505,12 +510,14 @@ def run_quality_gate(
             conn.isolation_level = psycopg.IsolationLevel.REPEATABLE_READ
             conn.read_only = True
             with conn.transaction():
+                row = conn.execute(BUILD_SQL, params).fetchone()  # which build these checks see (T083)
+                built_at = row[0] if row else None
                 results = [gather_check(conn, spec, target, params) for spec in specs]
         with psycopg.connect(dsn) as conn, conn.cursor() as cur:  # commits on leaving the block
             cur.executemany(
                 RECORD_CHECK_SQL,
                 [
-                    (run_id, day, symbol, r.check, r.severity, r.status, r.observed, r.expected)
+                    (run_id, day, symbol, r.check, r.severity, r.status, r.observed, r.expected, built_at)
                     for r in results
                 ],
             )
@@ -572,3 +579,60 @@ def run_verdicts(dsn: str, run_id: str, since: datetime) -> list[CheckResult]:
             return [CheckResult(*r) for r in conn.execute(VERDICTS_SQL, {"run_id": run_id, "since": since})]
     except psycopg.Error as exc:
         raise TransientError(f"cannot read meta.check_results: {str(exc).splitlines()[0]}") from exc
+
+
+# ---- publish (T083): let readers see a build, if and only if the gate has passed THAT build --------
+BUILD_VERDICTS_SQL = """
+SELECT check_name, symbol || '/' || day, status, observed, expected, severity
+FROM meta.check_results
+WHERE day = %(day)s AND symbol = %(symbol)s
+  AND checked_at = (SELECT max(checked_at) FROM meta.check_results
+                    WHERE day = %(day)s AND symbol = %(symbol)s AND built_at = %(built_at)s)
+ORDER BY id
+"""
+# In one transaction, so readers go from the old version to the new one in a single step.
+PUBLISH_SQL = (
+    """DELETE FROM gold.fact_trade_previous
+       WHERE symbol = %(symbol)s AND trade_time >= %(day_start)s AND trade_time < %(day_end)s""",
+    """DELETE FROM gold.fact_market_minute_previous
+       WHERE symbol = %(symbol)s AND minute_utc >= %(day_start)s AND minute_utc < %(day_end)s""",
+    """UPDATE meta.gold_partitions SET serving_built_at = built_at
+       WHERE symbol = %(symbol)s AND day = %(day)s""",
+)
+
+
+def publish_day(dsn: str, symbol: str, day: date) -> str:
+    """Publish the build of (symbol, day) that is in gold now. Returns what happened.
+
+    It does not trust the caller to have run the gate: clearing one Airflow task, or a typed command,
+    can start it at any time. It looks for the gate's verdict on exactly this build.
+    """
+    params = {"symbol": symbol, "day": day, **day_window(day)}
+    try:
+        with psycopg.connect(dsn) as conn, psycopg.ClientCursor(conn) as cur:
+            cur.execute(LOCK_SQL, params)  # the build's lock: no rebuild can slip in between
+            row = cur.execute(BUILD_SQL, params).fetchone()
+            if row is None:
+                raise PermanentError(f"{symbol} {day}: nothing to publish - the day has not been built")
+            built_at, serving = row
+            if serving == built_at:
+                return "already published"
+            verdicts = [
+                CheckResult(*r) for r in cur.execute(BUILD_VERDICTS_SQL, {**params, "built_at": built_at})
+            ]
+            if not verdicts:
+                raise PermanentError(f"{symbol} {day}: NOT published - the gate has not judged this build")
+            if failed := [r.check for r in blocking(verdicts)]:
+                raise PermanentError(
+                    f"{symbol} {day}: NOT published - the gate blocked it: {', '.join(failed)}"
+                )
+            for statement in PUBLISH_SQL:
+                cur.execute(statement, params)
+    except psycopg.Error as exc:
+        first_line = str(exc).splitlines()[0]
+        if isinstance(exc, psycopg.OperationalError):
+            raise TransientError(f"database unavailable: {first_line}") from exc
+        raise PermanentError(f"cannot publish: {first_line} - run: make gold") from exc
+    outcome = "published" if serving is None else "published, replacing the previous version"
+    logger.info("%s %s: %s", symbol, day, outcome)
+    return outcome

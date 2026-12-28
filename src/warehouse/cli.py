@@ -12,6 +12,7 @@ uv run warehouse backfill --start YYYY-MM-DD --end YYYY-MM-DD [--symbol S] [--da
 uv run warehouse load-instruments [--page-id N]
 uv run warehouse build-gold --day D | --start D --end D [--symbol S]
 uv run warehouse quality-gate --day D [--symbol S]
+uv run warehouse publish --day D [--symbol S]
 uv run warehouse find-dirty-days [--symbol S] [--start D] [--end D]
 """
 
@@ -34,7 +35,14 @@ from warehouse.load import LoadResult, load_run
 from warehouse.log import new_run_id, setup_logging
 from warehouse.runs import Run, record_run
 from warehouse.scd2 import run_scd2
-from warehouse.validate import FAIL, blocking, format_summary, run_quality_gate, validate_run
+from warehouse.validate import (
+    FAIL,
+    blocking,
+    format_summary,
+    publish_day,
+    run_quality_gate,
+    validate_run,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +57,7 @@ RECORDED = {
     "build-gold",
     "quality-gate",
     "find-dirty-days",
+    "publish",
 }
 ALL_SYMBOLS = {"exchangeinfo", "load-instruments", "find-dirty-days"}
 
@@ -120,6 +129,11 @@ def build_parser() -> argparse.ArgumentParser:
     qg = sub.add_parser("quality-gate", help="run quality/checks.yml for one built day; exit 1 if it blocks")
     qg.add_argument("--day", type=date.fromisoformat, required=True, help="one UTC day, YYYY-MM-DD")
     qg.add_argument("--symbol", default=None, help="default: first symbol in config.yaml")
+    pb = sub.add_parser(
+        "publish", help="let readers of mart.* see a built day; refuses unless its gate passed"
+    )
+    pb.add_argument("--day", type=date.fromisoformat, required=True, help="one UTC day, YYYY-MM-DD")
+    pb.add_argument("--symbol", default=None, help="default: first symbol in config.yaml")
     dd = sub.add_parser("find-dirty-days", help="published days whose inputs have changed; exit 1 if any")
     dd.add_argument("--symbol", default=None, help="default: all symbols")
     dd.add_argument("--start", type=date.fromisoformat, default=None, help="first UTC day (default: all)")
@@ -275,6 +289,10 @@ def dispatch(args: argparse.Namespace, settings: Settings, run_id: str, run: Run
         print(format_summary(run_id, results))
         if blocked := [r.check for r in blocking(results)]:
             raise PermanentError(f"quality gate blocked by {', '.join(blocked)}")
+
+    elif args.command == "publish":
+        symbol = args.symbol or settings.symbols[0]
+        print(f"{symbol} {args.day}: {publish_day(settings.dsn.get_secret_value(), symbol, args.day)}")
 
     elif args.command == "find-dirty-days":
         checked, dirty = find_dirty_days(settings.dsn.get_secret_value(), args.symbol, args.start, args.end)

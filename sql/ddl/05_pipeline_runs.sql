@@ -26,6 +26,10 @@ CREATE TABLE IF NOT EXISTS meta.pipeline_runs (
 );
 CREATE INDEX IF NOT EXISTS pipeline_runs_day_idx ON meta.pipeline_runs (day, symbol);
 
+-- T083: WHICH build the gate judged. Comparing times is not enough: built_at is the START of the build's
+-- transaction, so a verdict on the previous build can carry a later time than the next one (T064 again).
+ALTER TABLE meta.check_results ADD COLUMN IF NOT EXISTS built_at timestamptz;
+
 -- CREATE OR REPLACE VIEW cannot drop or reorder columns, so replace both by hand. Views hold no data.
 DROP VIEW IF EXISTS meta.v_last_30_days;
 DROP VIEW IF EXISTS meta.v_day_status;
@@ -34,10 +38,10 @@ CREATE VIEW meta.v_day_status AS
 WITH runs AS (
     SELECT * FROM meta.pipeline_runs WHERE day IS NOT NULL AND symbol IS NOT NULL
 ),
--- the newest attempt of any task that BUILDS the day (the gate judges the day, it doesn't build it)
+-- the newest attempt of any task that BUILDS the day (the gate judges it, publish releases it)
 last_step AS (
     SELECT DISTINCT ON (day, symbol) day, symbol, task, status, started_at, error
-    FROM runs WHERE task NOT IN ('quality_gate', 'quality-gate')
+    FROM runs WHERE task NOT IN ('quality_gate', 'quality-gate', 'publish')
     ORDER BY day, symbol, id DESC
 ),
 -- the newest run of the day: its last attempt of each task, so a retried task is counted once
@@ -59,7 +63,8 @@ run_totals AS (
 ),
 -- what is in gold now
 gold AS (
-    SELECT day, symbol, max(built_at) AS built_at, bool_or(status = 'dirty') AS dirty,
+    SELECT day, symbol, max(built_at) AS built_at, max(serving_built_at) AS serving_built_at,
+           bool_or(status = 'dirty') AS dirty,
            max(staging_rows) AS staging_rows,
            max(output_rows) FILTER (WHERE table_name = 'fact_trade')         AS trade_rows,
            max(output_rows) FILTER (WHERE table_name = 'fact_market_minute') AS minute_rows
@@ -67,7 +72,7 @@ gold AS (
 ),
 -- the newest gate evaluation: its verdicts were inserted by one transaction, so they share checked_at
 gate AS (
-    SELECT DISTINCT ON (day, symbol) day, symbol, checked_at,
+    SELECT DISTINCT ON (day, symbol) day, symbol, checked_at, max(built_at) AS judged,
            CASE WHEN bool_or(status = 'ERROR' OR (status = 'FAIL' AND severity = 'error')) THEN 'FAIL'
                 WHEN bool_or(status <> 'PASS') THEN 'WARN'
                 ELSE 'PASS' END AS result
@@ -93,11 +98,14 @@ SELECT day, symbol,
        END AS build_status,
        CASE
            WHEN g.built_at IS NULL OR c.checked_at IS NULL THEN 'none'
-           WHEN c.checked_at < g.built_at                  THEN 'stale'   -- judged an earlier build
+           -- judged another build. (Verdicts from before T083 don't say which: go by the time.)
+           WHEN NOT coalesce(c.judged = g.built_at, c.checked_at > g.built_at) THEN 'stale'
            ELSE c.result
        END AS gate_result,
-       -- Until T083 adds a publish step, COMMIT is publish: whatever is in gold, readers can see
-       CASE WHEN g.built_at IS NULL THEN 'not live' ELSE 'live' END AS publish_status,
+       -- what readers of mart.* get for this day
+       CASE WHEN g.serving_built_at = g.built_at    THEN 'published'
+            WHEN g.serving_built_at IS NOT NULL     THEN 'previous version'
+            ELSE 'not published' END AS publish_status,
        g.staging_rows, g.trade_rows, g.minute_rows,
        t.work_time, t.attempts, t.run_id AS last_run_id, t.last_error
 FROM keys
@@ -120,7 +128,7 @@ expected AS (
 SELECT day, symbol,
        coalesce(v.build_status, 'MISSING')    AS build_status,
        coalesce(v.gate_result, 'none')        AS gate_result,
-       coalesce(v.publish_status, 'not live') AS publish_status,
+       coalesce(v.publish_status, 'not published') AS publish_status,
        v.staging_rows, v.trade_rows, v.minute_rows, v.work_time, v.attempts, v.last_run_id, v.last_error
 FROM expected LEFT JOIN meta.v_day_status v USING (day, symbol)
 ORDER BY day DESC, symbol;
