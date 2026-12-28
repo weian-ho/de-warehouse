@@ -2,8 +2,8 @@
 -- T066: one row per (gold table, UTC day, symbol) that `warehouse build-gold` has published.
 -- It records WHAT EACH BUILD USED, so T082 can later find days whose inputs have changed
 -- (a late trade, a corrected row, a newer instrument snapshot). Written only by build-gold,
--- in the same transaction as the gold rows it describes; `warehouse find-dirty-days` (T082) only
--- switches `status`. Idempotent.
+-- in the same transaction as the gold rows it describes; `warehouse find-dirty-days` (T082)
+-- only switches `status`, `publish` (T083) only sets serving_built_at. Idempotent.
 
 CREATE TABLE IF NOT EXISTS meta.gold_partitions (
     table_name               text        NOT NULL,   -- 'fact_trade' | 'fact_market_minute'
@@ -22,3 +22,8 @@ CREATE TABLE IF NOT EXISTS meta.gold_partitions (
 
 -- T082: rows and qty alone miss a corrected PRICE. NULL = built before T082: not compared.
 ALTER TABLE meta.gold_partitions ADD COLUMN IF NOT EXISTS staging_quote numeric;   -- sum(price * qty)
+
+-- T083: the built_at of the version readers get through mart.*: = built_at when this build is published,
+-- older while a rebuild waits for its gate, NULL if the day was never published. A column of its own,
+-- because a day can be published AND dirty.
+ALTER TABLE meta.gold_partitions ADD COLUMN IF NOT EXISTS serving_built_at timestamptz;

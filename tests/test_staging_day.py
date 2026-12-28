@@ -1,5 +1,5 @@
 """Is one UTC day right? T073: day completeness checks and the daily-file download. T077: the quality gate.
-T082: days whose inputs changed after they were built.
+T082: days whose inputs changed after they were built. T083: silver, and publishing to mart.
 
 No network, no Airflow. The last section runs quality/checks.yml on a real, throwaway Postgres
 database and is SKIPPED (not failed) if Postgres can't be reached.
@@ -8,6 +8,7 @@ database and is SKIPPED (not failed) if Postgres can't be reached.
 import hashlib
 import json
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 
 import psycopg
@@ -41,6 +42,7 @@ from warehouse.validate import (
     decide_check,
     format_alert,
     load_checks,
+    publish_day,
     run_quality_gate,
     run_verdicts,
 )
@@ -299,7 +301,10 @@ def built(gate_dsn):
     """Four clean, built days, D last. Each test then breaks something on D."""
     with psycopg.connect(gate_dsn, autocommit=True) as conn:
         conn.execute("TRUNCATE raw.binance_agg_trades, meta.gold_partitions, meta.check_results")
-        conn.execute("TRUNCATE gold.fact_trade, gold.fact_market_minute, quarantine.trade_rejects")
+        conn.execute(
+            "TRUNCATE gold.fact_trade, gold.fact_market_minute, gold.fact_trade_previous, "
+            "gold.fact_market_minute_previous, quarantine.trade_rejects"
+        )
         conn.execute(
             """INSERT INTO raw.binance_agg_trades (symbol, agg_trade_id, price, qty, first_trade_id,
                    last_trade_id, ts_us, is_buyer_maker, is_best_match, source)
@@ -599,3 +604,109 @@ def test_the_repair_commands():
         "uv run warehouse build-gold --start 2024-12-05 --end 2024-12-05 --symbol BTCUSDT",
     ]
     assert text.count("quality-gate") == 4
+
+
+# ==== T083: silver and publish ====================================================================
+def test_silver_is_staging_in_the_common_shape_and_loses_nothing(built):
+    assert built.execute(
+        """SELECT count(*), count(*) FILTER (
+                      WHERE s.price = r.price AND s.qty = r.qty AND s.venue_code = 'binance'
+                        AND (extract(epoch FROM s.trade_time) * 1000000)::bigint = r.ts_us)
+           FROM raw.binance_agg_trades r LEFT JOIN silver.v_trades s USING (symbol, agg_trade_id)"""
+    ).fetchone() == (4 * PER_DAY, 4 * PER_DAY)
+
+
+def readers_see(conn) -> tuple:
+    """Everything mart.* shows for D: trades, distinct trades, value, minutes, and who built them."""
+    return conn.execute(
+        """SELECT count(*), count(DISTINCT agg_trade_id), sum(quote_qty),
+                  (SELECT sum(quote_volume) FROM mart.v_market_minute
+                   WHERE minute_utc >= '2024-12-10 00:00+00' AND minute_utc < '2024-12-11 00:00+00'),
+                  string_agg(DISTINCT load_run_id, ',')
+           FROM mart.v_fact_trade
+           WHERE trade_time >= '2024-12-10 00:00+00' AND trade_time < '2024-12-11 00:00+00'"""
+    ).fetchone()
+
+
+def leftovers(conn) -> int:
+    return conn.execute(
+        "SELECT (SELECT count(*) FROM gold.fact_trade_previous) + (SELECT count(*) FROM gold.fact_market_minute_previous)"
+    ).fetchone()[0]
+
+
+NOTHING = (0, 0, None, None, None)
+DAY_VALUE = PER_DAY * 97000 * Decimal("0.01")
+
+
+def publish(dsn) -> str:
+    return publish_day(dsn, "BTCUSDT", D)
+
+
+@pytest.fixture
+def published(gate_dsn, built):
+    gate(gate_dsn)
+    publish(gate_dsn)
+    return built
+
+
+def test_a_new_day_is_invisible_until_it_is_published(gate_dsn, built):
+    assert readers_see(built) == NOTHING
+    gate(gate_dsn)
+    assert readers_see(built) == NOTHING
+    assert publish(gate_dsn) == "published"
+    assert readers_see(built) == (PER_DAY, PER_DAY, DAY_VALUE, DAY_VALUE, "build")
+    assert publish(gate_dsn) == "already published"
+
+
+def test_a_rebuild_that_fails_the_gate_leaves_the_previous_version_in_place(gate_dsn, published):
+    version_1 = readers_see(published)
+    published.execute(f"UPDATE raw.binance_agg_trades SET price = -5 WHERE agg_trade_id = {MID}")
+    for run in ("bad", "bad again"):  # a second failed attempt must not push version 1 out
+        run_build_gold(gate_dsn, D, D, "BTCUSDT", run)
+        assert readers_see(published) == version_1
+        gate(gate_dsn)
+        with pytest.raises(PermanentError, match="blocked it: quarantined_trades"):
+            publish(gate_dsn)
+        assert readers_see(published) == version_1
+
+
+def test_a_good_rebuild_replaces_the_previous_version_in_one_step(gate_dsn, published):
+    version_1 = readers_see(published)
+    published.execute(f"UPDATE raw.binance_agg_trades SET price = 96000 WHERE agg_trade_id = {MID}")
+    run_build_gold(gate_dsn, D, D, "BTCUSDT", "v2")
+    gate(gate_dsn)
+    assert readers_see(published) == version_1
+    assert publish(gate_dsn) == "published, replacing the previous version"
+    new = DAY_VALUE - 1000 * Decimal("0.01")
+    assert readers_see(published) == (PER_DAY, PER_DAY, new, new, "v2")
+    assert leftovers(published) == 0
+
+
+def test_a_dirty_day_stays_visible(gate_dsn, published):
+    version_1 = readers_see(published)
+    published.execute(f"UPDATE raw.binance_agg_trades SET price = 96000 WHERE agg_trade_id = {MID}")
+    assert list(dirty(gate_dsn)) == [D]
+    assert readers_see(published) == version_1
+
+
+def test_publish_refuses_a_build_the_gate_has_not_judged(gate_dsn, built):
+    with pytest.raises(PermanentError, match="has not judged this build"):
+        publish(gate_dsn)
+    with pytest.raises(PermanentError, match="has not been built"):
+        publish_day(gate_dsn, "BTCUSDT", D + timedelta(days=30))
+
+
+def test_a_pass_for_the_previous_build_does_not_count_even_with_a_later_time(gate_dsn, built):
+    gate(gate_dsn)
+    run_build_gold(gate_dsn, D, D, "BTCUSDT", "v2")
+    built.execute("UPDATE meta.check_results SET checked_at = now() + interval '1 hour'")
+    with pytest.raises(PermanentError, match="has not judged this build"):
+        publish(gate_dsn)
+
+
+def test_a_failed_build_changes_nothing_for_readers(gate_dsn, published):
+    version_1 = readers_see(published)
+    published.execute(f"DELETE FROM raw.binance_agg_trades WHERE agg_trade_id = {MID}")
+    with pytest.raises(PermanentError, match="missing trade id"):
+        run_build_gold(gate_dsn, D, D, "BTCUSDT", "refused")
+    assert readers_see(published) == version_1 and leftovers(published) == 0

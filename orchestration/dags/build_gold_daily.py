@@ -1,6 +1,7 @@
 """build_gold_daily (T073): one UTC day of staging -> gold, once the day has closed.
 
-    ensure_staging(D) -> validate_staging(D) -> apply_dim_snapshots -> build_gold_day(D) -> quality_gate(D)
+    ensure_staging(D) -> validate_staging(D) -> apply_dim_snapshots -> build_gold_day(D)
+        -> quality_gate(D) -> publish(D)
 
 D comes only from the data interval. CronDataIntervalTimetable("0 0 * * *", UTC) gives each run the
 interval [D 00:00, D+1 00:00) and starts it after the interval closes. (A plain "@daily" string
@@ -9,8 +10,9 @@ would give a zero-width interval in Airflow 3; interval_day() refuses that.)
     ensure_staging    has D ARRIVED?   no -> TransientError -> retry later (the poll)
     validate_staging  is D CORRECT?    no -> PermanentError -> failed, a human repairs it
     build_gold_day    both facts in ONE transaction with the staging = fact_trade = minute audit (T066)
-    quality_gate      quality/checks.yml on the COMMITTED day; every verdict -> meta.check_results (T077)
-                      It fails the run but does not unpublish the day: a publish step comes in T083.
+    quality_gate      quality/checks.yml on the new version, which readers can't see yet (T077)
+    publish           the gate passed: readers of mart.* switch to it (T083)
+                      If the gate fails, publish never runs and readers keep the previous version.
 
 Every attempt of every task is recorded in meta.pipeline_runs (T078): SELECT * FROM meta.v_last_30_days;
 
@@ -31,7 +33,15 @@ from warehouse.bulk import ensure_day
 from warehouse.errors import PermanentError
 from warehouse.gold import run_build_gold
 from warehouse.scd2 import run_scd2
-from warehouse.validate import FAIL, PASS, blocking, format_summary, run_quality_gate, validate_day
+from warehouse.validate import (
+    FAIL,
+    PASS,
+    blocking,
+    format_summary,
+    publish_day,
+    run_quality_gate,
+    validate_day,
+)
 
 
 @dag(
@@ -107,7 +117,19 @@ def build_gold_daily():
             "warnings": [r.check for r in warnings],
         }
 
-    ensure_staging() >> validate_staging() >> apply_dim_snapshots() >> build_gold_day() >> quality_gate()
+    @task
+    def publish() -> str:
+        with day_task(get_current_context()) as t:
+            return publish_day(t.dsn, t.symbol, t.day)
+
+    (
+        ensure_staging()
+        >> validate_staging()
+        >> apply_dim_snapshots()
+        >> build_gold_day()
+        >> quality_gate()
+        >> publish()
+    )
 
 
 build_gold_daily()

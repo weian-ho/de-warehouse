@@ -12,9 +12,10 @@ One transaction:
   2. fact_trade           delete the day, rebuild it from staging   (sql/gold/build/fact_trade_day.sql)
                           impossible trades go to quarantine.trade_rejects instead (T080)
   3. fact_market_minute   delete the day, rebuild it from (2)       (sql/gold/build/fact_market_minute_day.sql)
-  4. audit        gold + rejects must equal staging, to the last digit (else: rollback, nothing published)
+  4. audit        gold + rejects must equal staging, to the last digit (else: rollback, nothing changes)
   5. record       meta.gold_partitions: what this build used and produced
-  COMMIT = publish. Until then every reader keeps seeing the previous version of the day.
+  COMMIT makes the new version visible to the quality gate, not to readers: they use mart.*, which
+  keeps serving the previous version until `warehouse publish` (T083).
 
 Contrast with A1's staging load: staging is append-only, so there ON CONFLICT DO NOTHING plus a
 forward-only watermark is right. A gold row is a CALCULATION whose inputs can grow (a late trade)
@@ -130,7 +131,7 @@ def _run_model(cur: psycopg.ClientCursor, model: str, params: dict) -> list[str]
 
 
 def build_day(conn: psycopg.Connection, day: date, symbol: str, run_id: str) -> BuildResult:
-    """Build one (day, symbol) into both gold facts. One transaction: all of it is published, or none."""
+    """Build one (day, symbol) into both gold facts. One transaction: all of it, or none."""
     params = {"day": day, "symbol": symbol, "run_id": run_id, **day_window(day)}
     # ClientCursor binds parameters client-side, which allows a model file to hold two statements.
     with conn.transaction(), psycopg.ClientCursor(conn) as cur:
@@ -409,5 +410,7 @@ def format_dirty_days(checked: int, dirty: list[PublishedDay]) -> str:
                 f"  uv run warehouse backfill {span}      # first: reload staging from the daily files"
             )
         lines.append(f"  uv run warehouse build-gold {span}")
-        lines += [f"  uv run warehouse quality-gate --day {d.day} --symbol {d.symbol}" for d in r]
+        for d in r:
+            which = f"--day {d.day} --symbol {d.symbol}"
+            lines.append(f"  uv run warehouse quality-gate {which} && uv run warehouse publish {which}")
     return "\n".join(lines)

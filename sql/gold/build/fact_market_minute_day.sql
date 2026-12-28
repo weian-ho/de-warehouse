@@ -4,9 +4,19 @@
 -- Built from the gold.fact_trade rows that fact_trade_day.sql has just written in the SAME
 -- transaction, so both tables always describe the same set of trades.
 --
--- Parameters: %(symbol)s, %(day_start)s, %(day_end)s, %(run_id)s  (see fact_trade_day.sql)
+-- Parameters: %(symbol)s, %(day_start)s, %(day_end)s, %(run_id)s, %(day)s  (see fact_trade_day.sql)
 
--- 1. Remove the day's previous minutes. The primary key (venue_key, symbol, minute_utc)
+-- 1a. Keep the published version for readers until the new one is published (see fact_trade_day.sql).
+INSERT INTO gold.fact_market_minute_previous
+SELECT m.*
+FROM gold.fact_market_minute m
+JOIN gold.dim_venue v ON v.venue_code = 'binance' AND m.venue_key = v.venue_key
+WHERE m.symbol = %(symbol)s AND m.minute_utc >= %(day_start)s AND m.minute_utc < %(day_end)s
+  AND EXISTS (SELECT 1 FROM meta.gold_partitions p
+              WHERE p.table_name = 'fact_market_minute' AND p.symbol = %(symbol)s AND p.day = %(day)s
+                AND p.serving_built_at = p.built_at);
+
+-- 1b. Remove the day's previous minutes. The primary key (venue_key, symbol, minute_utc)
 --    serves this range directly.
 DELETE FROM gold.fact_market_minute m
 USING gold.dim_venue v

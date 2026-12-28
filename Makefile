@@ -4,8 +4,8 @@
 PG_CONTAINER ?= dw_postgres
 SYMBOL       ?= BTCUSDT
 MAX_PAGES    ?= 100
-DDL          := sql/ddl/01_bronze_meta.sql sql/ddl/02_raw_binance.sql sql/ddl/03_snapshot_state.sql sql/ddl/04_gold_partitions.sql sql/ddl/05_pipeline_runs.sql sql/ddl/06_quarantine.sql
-GOLD_DDL     := sql/gold/00_extensions.sql sql/gold/01_dimensions.sql sql/gold/02_facts.sql sql/gold/03_seed.sql
+DDL          := sql/ddl/01_bronze_meta.sql sql/ddl/02_raw_binance.sql sql/ddl/03_snapshot_state.sql sql/ddl/04_gold_partitions.sql sql/ddl/05_pipeline_runs.sql sql/ddl/06_quarantine.sql sql/ddl/07_silver.sql
+GOLD_DDL     := sql/gold/00_extensions.sql sql/gold/01_dimensions.sql sql/gold/02_facts.sql sql/gold/03_seed.sql sql/gold/04_mart.sql
 # psql inside the container, stopping at the first error; NOTICEs ("already exists, skipping") hidden
 PSQL         := docker exec -i -e PGOPTIONS="-c client_min_messages=warning" $(PG_CONTAINER) \
                 sh -c 'psql -q -X -v ON_ERROR_STOP=1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB" "$$@"' --
